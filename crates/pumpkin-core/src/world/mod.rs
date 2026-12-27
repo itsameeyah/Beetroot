@@ -303,7 +303,7 @@ struct WorldTickGuard<'a>(&'a World);
 
 impl Drop for WorldTickGuard<'_> {
     fn drop(&mut self) {
-        self.0.in_world_tick.store(false, Ordering::Release);
+        self.0.in_world_tick.store(false, Ordering::SeqCst);
         self.0.flush_pending_entity_removals();
     }
 }
@@ -1864,9 +1864,44 @@ impl World {
                     .chunk_send_cursor
                     .fetch_add((len / 8).max(1), Ordering::Relaxed)
                     % len;
+                let has_spawn_priority = players.iter().any(|p| p.needs_initial_spawn_chunks());
+                let mut batches: Vec<Option<crate::net::chunk_sender::PreparedBatch>> =
+                    (0..len).map(|_| None).collect();
+                let mut handled = if has_spawn_priority {
+                    vec![false; len]
+                } else {
+                    Vec::new()
+                };
+                if has_spawn_priority {
+                    let priority_results: Vec<(usize, Option<crate::net::chunk_sender::PreparedBatch>)> =
+                        players
+                            .par_iter()
+                            .enumerate()
+                            .filter(|(_, p)| p.needs_initial_spawn_chunks())
+                            .map(|(idx, player)| {
+                                (
+                                    idx,
+                                    player.prepare_chunk_batch_for_tick_budgeted(
+                                        self,
+                                        server,
+                                        Some(&remaining_chunks),
+                                    ),
+                                )
+                            })
+                            .collect();
+                    for (idx, batch) in priority_results {
+                        handled[idx] = true;
+                        batches[idx] = batch;
+                    }
+                }
                 let tail: Vec<_> = players[start..]
                     .par_iter()
-                    .map(|player| {
+                    .enumerate()
+                    .map(|(offset, player)| {
+                        let idx = start + offset;
+                        if has_spawn_priority && handled[idx] {
+                            return None;
+                        }
                         player.prepare_chunk_batch_for_tick_budgeted(
                             self,
                             server,
@@ -1874,9 +1909,18 @@ impl World {
                         )
                     })
                     .collect();
-                let mut head: Vec<_> = players[..start]
+                for (offset, batch) in tail.into_iter().enumerate() {
+                    if batch.is_some() {
+                        batches[start + offset] = batch;
+                    }
+                }
+                let head: Vec<_> = players[..start]
                     .par_iter()
-                    .map(|player| {
+                    .enumerate()
+                    .map(|(idx, player)| {
+                        if has_spawn_priority && handled[idx] {
+                            return None;
+                        }
                         player.prepare_chunk_batch_for_tick_budgeted(
                             self,
                             server,
@@ -1884,8 +1928,12 @@ impl World {
                         )
                     })
                     .collect();
-                head.extend(tail);
-                head
+                for (idx, batch) in head.into_iter().enumerate() {
+                    if batch.is_some() {
+                        batches[idx] = batch;
+                    }
+                }
+                batches
             } else {
                 players
                     .par_iter()
@@ -2035,7 +2083,7 @@ impl World {
         let use_fast_regions = pumpkin_config::beetroot::get()
             .entity_tick
             .fast_parallel_regions
-            && tickable.len() >= 16
+            && tickable.len() >= 64
             && !entity_islands::plugins_observe_entity_ticks(&server.plugin_manager);
         if use_fast_regions {
             let (difficulty, command_blocks_work) = {
@@ -5661,7 +5709,7 @@ impl World {
     }
 
     fn flush_pending_entity_removals(&self) {
-        if self.pending_entity_removals.swap(false, Ordering::AcqRel) {
+        if self.pending_entity_removals.swap(false, Ordering::SeqCst) {
             self.entities.rcu(|current_entities| {
                 current_entities
                     .iter()
@@ -5708,8 +5756,11 @@ impl World {
 
         self.spawn_state.load().remove_entity(self, entity);
         self.entity_tracker.remove_entity(entity, self);
-        if self.in_world_tick.load(Ordering::Acquire) {
-            self.pending_entity_removals.store(true, Ordering::Release);
+        if self.in_world_tick.load(Ordering::SeqCst) {
+            self.pending_entity_removals.store(true, Ordering::SeqCst);
+            if !self.in_world_tick.load(Ordering::SeqCst) {
+                self.flush_pending_entity_removals();
+            }
         } else {
             self.entities.rcu(|current_entities| {
                 let mut new_entities = (**current_entities).clone();

@@ -260,6 +260,14 @@ pub struct CrowdLodConfig {
     pub half_max_players: usize,
     /// Update interval in ticks for players pushed into the crowd-throttled tier.
     pub crowd_interval_ticks: u64,
+    /// Maximum number of nearest players visible per viewer (`0` disables culling).
+    /// Useful for 1,500–2,500+ player gatherings to protect server bandwidth and client FPS.
+    pub max_visible_players: usize,
+    /// How often (in ticks) per-chunk crowd LOD and visibility radius cutoffs are refreshed.
+    pub cutoff_update_interval_ticks: u64,
+    /// How often (in ticks) sub-chunk entity visibility pairing scans run on busy worlds
+    /// (`> 8` players). Chunk crossings, joins, and teleports always pair immediately.
+    pub visibility_update_interval_ticks: u64,
 }
 
 impl Default for CrowdLodConfig {
@@ -269,6 +277,9 @@ impl Default for CrowdLodConfig {
             full_max_players: 80,
             half_max_players: 200,
             crowd_interval_ticks: 8,
+            max_visible_players: 0,
+            cutoff_update_interval_ticks: 8,
+            visibility_update_interval_ticks: 4,
         }
     }
 }
@@ -701,6 +712,24 @@ impl BeetrootConfig {
             out,
             "    crowd-interval-ticks: {}",
             self.entity_lod.crowd.crowd_interval_ticks
+        );
+        out.push_str("    # Hard cap on visible players per viewer (0 = unlimited; e.g. 250-400 for 2,000+ player events).\n");
+        let _ = writeln!(
+            out,
+            "    max-visible-players: {}",
+            self.entity_lod.crowd.max_visible_players
+        );
+        out.push_str("    # Ticks between per-chunk crowd LOD cutoff refreshes.\n");
+        let _ = writeln!(
+            out,
+            "    cutoff-update-interval-ticks: {}",
+            self.entity_lod.crowd.cutoff_update_interval_ticks
+        );
+        out.push_str("    # Ticks between sub-chunk entity visibility scans on busy worlds (chunk crossings are always immediate).\n");
+        let _ = writeln!(
+            out,
+            "    visibility-update-interval-ticks: {}",
+            self.entity_lod.crowd.visibility_update_interval_ticks
         );
         out.push('\n');
 
@@ -1173,6 +1202,13 @@ fn apply_crowd_lod(
         "full-max-players" => cfg.full_max_players = parse_int(value, &full_key, line_no)?,
         "half-max-players" => cfg.half_max_players = parse_int(value, &full_key, line_no)?,
         "crowd-interval-ticks" => cfg.crowd_interval_ticks = parse_int(value, &full_key, line_no)?,
+        "max-visible-players" => cfg.max_visible_players = parse_int(value, &full_key, line_no)?,
+        "cutoff-update-interval-ticks" => {
+            cfg.cutoff_update_interval_ticks = parse_int(value, &full_key, line_no)?;
+        }
+        "visibility-update-interval-ticks" => {
+            cfg.visibility_update_interval_ticks = parse_int(value, &full_key, line_no)?;
+        }
         _ => {}
     }
     Ok(())
@@ -1702,6 +1738,9 @@ voice-chat:
                     full_max_players: 16,
                     half_max_players: 48,
                     crowd_interval_ticks: 20,
+                    max_visible_players: 300,
+                    cutoff_update_interval_ticks: 10,
+                    visibility_update_interval_ticks: 5,
                     ..super::CrowdLodConfig::default()
                 },
                 ..super::BeetrootEntityLodConfig::default()

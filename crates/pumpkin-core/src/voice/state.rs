@@ -265,8 +265,6 @@ pub struct VoiceConnection {
     pub last_sent_keep_alive_ms: AtomicU64,
     /// Lock-free UDP ingress rate limiter.
     pub udp_limiter: RateLimiter,
-    /// Lock-free TCP custom payload ingress rate limiter.
-    pub tcp_limiter: RateLimiter,
 }
 
 impl VoiceConnection {
@@ -285,7 +283,6 @@ impl VoiceConnection {
             last_keep_alive_ms: AtomicU64::new(now),
             last_sent_keep_alive_ms: AtomicU64::new(now),
             udp_limiter: RateLimiter::new(),
-            tcp_limiter: RateLimiter::new(),
         }
     }
 
@@ -505,7 +502,11 @@ impl VoiceSpatialSnapshot {
         out: &mut Vec<(usize, f64)>,
     ) {
         out.clear();
-        if radius < 0.0 || !radius.is_finite() {
+        if !sender.pos[0].is_finite()
+            || !sender.pos[2].is_finite()
+            || !radius.is_finite()
+            || radius <= 0.0
+        {
             return;
         }
         let radius_sq = radius * radius;
@@ -513,6 +514,24 @@ impl VoiceSpatialSnapshot {
         let max_cx = cell_coord(sender.pos[0] + radius);
         let min_cz = cell_coord(sender.pos[2] - radius);
         let max_cz = cell_coord(sender.pos[2] + radius);
+        let span_x = i64::from(max_cx) - i64::from(min_cx) + 1;
+        let span_z = i64::from(max_cz) - i64::from(min_cz) + 1;
+
+        if span_x <= 0 || span_z <= 0 || span_x.saturating_mul(span_z) > self.entries.len() as i64 {
+            for (idx, entry) in self.entries.iter().enumerate() {
+                if entry.dimension_key != sender.dimension_key || entry.uuid == sender.uuid {
+                    continue;
+                }
+                let dx = entry.pos[0] - sender.pos[0];
+                let dy = entry.pos[1] - sender.pos[1];
+                let dz = entry.pos[2] - sender.pos[2];
+                let dist_sq = dx * dx + dy * dy + dz * dz;
+                if dist_sq <= radius_sq {
+                    out.push((idx, dist_sq));
+                }
+            }
+            return;
+        }
 
         for cx in min_cx..=max_cx {
             for cz in min_cz..=max_cz {
@@ -575,6 +594,8 @@ pub struct VoiceState {
     pub pending_logins: DashMap<Uuid, u64, FxBuildHasher>,
     /// Outstanding `/voicechat test` UDP ping probes keyed by ping UUID.
     pub pending_pings: DashMap<Uuid, PendingPing, FxBuildHasher>,
+    /// Per-player lock-free TCP custom payload ingress rate limiters.
+    pub tcp_limiters: DashMap<Uuid, RateLimiter, FxBuildHasher>,
     /// Lock-free immutable spatial index swapped once per tick.
     pub spatial: ArcSwap<VoiceSpatialSnapshot>,
     /// Random per-boot HMAC-SHA256 secret used for v21 anti-spoofing handshake nonces.
@@ -602,6 +623,7 @@ impl VoiceState {
             categories: DashMap::default(),
             pending_logins: DashMap::default(),
             pending_pings: DashMap::default(),
+            tcp_limiters: DashMap::default(),
             spatial: ArcSwap::from_pointee(VoiceSpatialSnapshot::empty()),
             hmac_secret,
         }

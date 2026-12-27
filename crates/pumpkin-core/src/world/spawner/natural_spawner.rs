@@ -809,7 +809,7 @@ const fn category_schedule(
 
     match category.id {
         MONSTER => Some((spawning_cfg.ticks_per_monster_spawns, 0)),
-        CREATURE => Some((spawning_cfg.ticks_per_animal_spawns, 1)),
+        CREATURE => Some((spawning_cfg.ticks_per_animal_spawns, 0)),
         AMBIENT => Some((spawning_cfg.ticks_per_ambient_spawns, 7)),
         WATER_CREATURE => Some((spawning_cfg.ticks_per_water_spawns, 13)),
         WATER_AMBIENT => Some((spawning_cfg.ticks_per_water_ambient_spawns, 19)),

@@ -6,7 +6,7 @@ pub mod state;
 pub mod udp;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -34,9 +34,10 @@ use self::protocol::{
     encode_remove_group_into, encode_remove_player_state_into,
 };
 use self::state::{
-    PERM_GROUPS, PendingPing, PlayerVoiceState, VoiceConnection, VoiceGroup, VoiceGroupSummary,
-    VoiceSpatialSnapshot, VoiceState, has_voice_permission, is_valid_category_id,
-    is_valid_group_name, is_valid_group_password, register_default_permissions, unix_time_ms,
+    PERM_GROUPS, PendingPing, PlayerVoiceState, VoiceConnection, VoiceGroup,
+    VoiceGroupSummary, VoiceSpatialSnapshot, VoiceState, has_voice_permission,
+    is_valid_category_id, is_valid_group_name, is_valid_group_password,
+    register_default_permissions, unix_time_ms,
 };
 use self::udp::{compute_worker_count, send_encrypted_packet, spawn_workers};
 
@@ -51,6 +52,7 @@ pub struct VoiceServer {
     /// Shared lock-free voice state, groups, categories, and spatial snapshot.
     pub state: VoiceState,
     running: Arc<AtomicBool>,
+    bound_port: AtomicU16,
     shutdown_notify: Arc<Notify>,
     udp_socket: RwLock<Option<Arc<UdpSocket>>>,
     worker_handles: Mutex<Vec<JoinHandle<()>>>,
@@ -63,6 +65,7 @@ impl VoiceServer {
         Arc::new(Self {
             state: VoiceState::new(),
             running: Arc::new(AtomicBool::new(false)),
+            bound_port: AtomicU16::new(0),
             shutdown_notify: Arc::new(Notify::new()),
             udp_socket: RwLock::new(None),
             worker_handles: Mutex::new(Vec::new()),
@@ -94,6 +97,11 @@ impl VoiceServer {
                 return;
             }
         };
+
+        let actual_port = primary_socket
+            .local_addr()
+            .map_or(bind_addr.port(), |a| a.port());
+        self.bound_port.store(actual_port, Ordering::Relaxed);
 
         *self
             .udp_socket
@@ -138,8 +146,27 @@ impl VoiceServer {
         self.state.connections_by_player.clear();
         self.state.pending_logins.clear();
         self.state.pending_pings.clear();
+        self.state.tcp_limiters.clear();
+        self.bound_port.store(0, Ordering::Relaxed);
         for mut st in self.state.states.iter_mut() {
             st.disconnected = true;
+        }
+    }
+
+    /// Synchronizes voice engine lifecycle state after `beetroot.yml` is reloaded.
+    pub fn on_config_reload(self: &Arc<Self>, server: &Arc<Server>) {
+        let (enabled, force_voice_chat) = {
+            let cfg = pumpkin_config::beetroot::get();
+            (cfg.voice_chat.enabled, cfg.voice_chat.force_voice_chat)
+        };
+        let is_running = self.running.load(Ordering::Acquire);
+        if !enabled && is_running {
+            self.shutdown();
+        } else if enabled && !is_running {
+            self.start(server);
+        }
+        if !force_voice_chat {
+            self.state.pending_logins.clear();
         }
     }
 
@@ -215,6 +242,10 @@ impl VoiceServer {
     pub fn on_player_leave(&self, player: &Player, server: &Server) {
         let uuid = player.gameprofile.id;
         self.state.pending_logins.remove(&uuid);
+        self.state
+            .pending_pings
+            .retain(|_, ping| ping.requester_uuid != uuid && ping.target_uuid != uuid);
+        self.state.tcp_limiters.remove(&uuid);
 
         if let Some((_, conn)) = self.state.connections_by_player.remove(&uuid) {
             self.state.connections_by_id.remove(&conn.connection_id);
@@ -248,9 +279,13 @@ impl VoiceServer {
         }
 
         let uuid = player.gameprofile.id;
-        if let Some(conn) = self.state.connections_by_player.get(&uuid)
-            && !conn.tcp_limiter.try_consume(cfg.tcp_rate_limit_per_sec)
-        {
+        let allowed = self
+            .state
+            .tcp_limiters
+            .entry(uuid)
+            .or_default()
+            .try_consume(cfg.tcp_rate_limit_per_sec);
+        if !allowed {
             debug!("Rate-limited voice TCP payload on {channel} for {uuid}");
             return;
         }
@@ -305,7 +340,9 @@ impl VoiceServer {
             }
         }
 
-        self.move_player_to_group(player, server, group_id);
+        if !self.move_player_to_group(player, server, group_id) {
+            return Err("Voice group not found.");
+        }
         Ok(group_name)
     }
 
@@ -457,17 +494,22 @@ impl VoiceServer {
     }
 
     /// Finalizes state synchronization over TCP once a player's UDP handshake succeeds.
-    pub(crate) fn on_udp_connected(&self, player_uuid: Uuid, server: &Arc<Server>) {
-        self.state.pending_logins.remove(&player_uuid);
-
+    pub(crate) fn on_udp_connected(
+        &self,
+        player_uuid: Uuid,
+        connection_id: Uuid,
+        server: &Arc<Server>,
+    ) {
         let Some(conn) = self
             .state
             .connections_by_player
             .get(&player_uuid)
+            .filter(|c| c.connection_id == connection_id)
             .map(|c| Arc::clone(&c))
         else {
             return;
         };
+        self.state.pending_logins.remove(&player_uuid);
         let ver = conn.compat_version;
 
         let wire = {
@@ -542,10 +584,17 @@ impl VoiceServer {
             .entry(uuid)
             .or_insert_with(|| PlayerVoiceState::new(uuid, player.gameprofile.name.clone()));
 
+        let bound_port = self.bound_port.load(Ordering::Relaxed);
+        let advertised_port = if bound_port != 0 {
+            bound_port
+        } else {
+            cfg.port
+        };
+
         let secret_packet = SecretPacket {
             secret,
             connection_id,
-            server_port: i32::from(cfg.port),
+            server_port: i32::from(advertised_port),
             player_uuid: uuid,
             codec: cfg.codec_ordinal(),
             mtu_size: cfg.mtu_size.clamp(MIN_MTU_SIZE, MAX_MTU_SIZE),
@@ -622,12 +671,23 @@ impl VoiceServer {
         };
         let mut buf = Vec::with_capacity(64);
         group.to_wire().encode_into(&mut buf);
-        self.state.groups.insert(group_id, group);
         self.state
             .group_members
             .insert(group_id, DashSet::default());
+        self.state.groups.insert(group_id, group);
         self.broadcast_raw_channel(CH_ADD_GROUP, &buf, server);
-        self.move_player_to_group(player, server, group_id);
+        if !self.move_player_to_group(player, server, group_id)
+            && self
+                .state
+                .group_members
+                .remove_if(&group_id, |_, members| members.is_empty())
+                .is_some()
+        {
+            self.state.groups.remove(&group_id);
+            let mut remove_buf = Vec::with_capacity(16);
+            encode_remove_group_into(group_id, &mut remove_buf);
+            self.broadcast_raw_channel(CH_REMOVE_GROUP, &remove_buf, server);
+        }
     }
 
     fn handle_set_group(
@@ -650,11 +710,14 @@ impl VoiceServer {
         let _ = self.leave_group(player, server);
     }
 
-    fn move_player_to_group(&self, player: &Player, server: &Arc<Server>, group_id: Uuid) {
+    fn move_player_to_group(&self, player: &Player, server: &Arc<Server>, group_id: Uuid) -> bool {
         let uuid = player.gameprofile.id;
+        if !self.state.groups.contains_key(&group_id) {
+            return false;
+        }
         let old_group = {
             let Some(mut st) = self.state.states.get_mut(&uuid) else {
-                return;
+                return false;
             };
             let prev = st.group.replace(group_id);
             let wire = st.to_wire();
@@ -669,12 +732,32 @@ impl VoiceServer {
             self.remove_member_from_group(uuid, prev_id, server);
         }
 
-        self.state
-            .group_members
-            .entry(group_id)
-            .or_default()
-            .insert(uuid);
+        let inserted = self.state.groups.contains_key(&group_id)
+            && self.state.group_members.get(&group_id).is_some_and(|members| {
+                let still_in_group = self
+                    .state
+                    .states
+                    .get(&uuid)
+                    .is_some_and(|s| s.group == Some(group_id));
+                if still_in_group {
+                    members.insert(uuid);
+                }
+                still_in_group
+            });
+        if !inserted {
+            if let Some(mut st) = self.state.states.get_mut(&uuid)
+                && st.group == Some(group_id)
+            {
+                st.group = None;
+                let wire = st.to_wire();
+                drop(st);
+                self.broadcast_player_state(&wire, server);
+            }
+            return false;
+        }
+
         send_joined_group(player, Some(group_id), false);
+        true
     }
 
     fn remove_member_from_group(&self, player_uuid: Uuid, group_id: Uuid, server: &Server) {
@@ -693,9 +776,14 @@ impl VoiceServer {
                 .groups
                 .get(&group_id)
                 .is_some_and(|group| !group.persistent);
-            if should_remove {
+            if should_remove
+                && self
+                    .state
+                    .group_members
+                    .remove_if(&group_id, |_, members| members.is_empty())
+                    .is_some()
+            {
                 self.state.groups.remove(&group_id);
-                self.state.group_members.remove(&group_id);
                 let mut buf = Vec::with_capacity(16);
                 encode_remove_group_into(group_id, &mut buf);
                 self.broadcast_raw_channel(CH_REMOVE_GROUP, &buf, server);
@@ -782,7 +870,7 @@ impl VoiceServer {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
 
-        let mut timed_out_players = Vec::new();
+        let mut timed_out: Vec<(Uuid, Uuid)> = Vec::new();
         for entry in &self.state.connections_by_player {
             let conn = entry.value();
             if !conn.connected.load(Ordering::Acquire) {
@@ -790,7 +878,7 @@ impl VoiceServer {
             }
             let last_seen = conn.last_keep_alive_ms.load(Ordering::Relaxed);
             if now.saturating_sub(last_seen) > timeout_ms {
-                timed_out_players.push(conn.player_uuid);
+                timed_out.push((conn.player_uuid, conn.connection_id));
                 continue;
             }
             if let Some(ref udp) = socket {
@@ -802,8 +890,8 @@ impl VoiceServer {
             }
         }
 
-        for uuid in timed_out_players {
-            self.disconnect_timed_out_client(uuid, server);
+        for (uuid, conn_id) in timed_out {
+            self.disconnect_timed_out_client(uuid, conn_id, server);
         }
 
         let expired_ping_ids: Vec<Uuid> = self
@@ -847,11 +935,21 @@ impl VoiceServer {
         }
     }
 
-    fn disconnect_timed_out_client(&self, uuid: Uuid, server: &Arc<Server>) {
-        if let Some((_, conn)) = self.state.connections_by_player.remove(&uuid) {
-            conn.connected.store(false, Ordering::Release);
-            self.state.connections_by_id.remove(&conn.connection_id);
-        }
+    fn disconnect_timed_out_client(
+        &self,
+        uuid: Uuid,
+        timed_out_conn_id: Uuid,
+        server: &Arc<Server>,
+    ) {
+        let Some((_, conn)) = self
+            .state
+            .connections_by_player
+            .remove_if(&uuid, |_, c| c.connection_id == timed_out_conn_id)
+        else {
+            return;
+        };
+        conn.connected.store(false, Ordering::Release);
+        self.state.connections_by_id.remove(&conn.connection_id);
         let wire = {
             let Some(mut st) = self.state.states.get_mut(&uuid) else {
                 return;

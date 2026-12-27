@@ -147,6 +147,8 @@ Every single benchmark — including all original scenarios, Civ-event town/team
   - Add a benchmark where hundreds of bots actively place/break blocks in a shared area to test block-change broadcasts, `encoded_chunk_cache` invalidation, lighting, and neighbor updates.
 - **Live Client Voice + `/perf` + `/tpsbar` Playtest:**
   - Spin up a live Beetroot server with 1,000 bots (including active SVC voice bots) so you can join with the real Simple Voice Chat client mod and test `/perf`, `/tpsbar`, and crowd voice scaling firsthand.
+- **Flashback Server-Side Replay Recording (Stretch Goal):**
+  - Native built-in server-side replay recorder producing Flashback-compatible replay files directly inside Beetroot (zero external mod/plugin overhead, async chunked I/O off the tick thread).
 - **Scale-up ladder:** `1,500 → 2,000 → 2,500` bots to find the next ceiling on the 7800X3D.
 - **Auto-sized high-RAM unloaded chunk LRU cache** (configurable in `beetroot.yml`, `0 = auto` % of system RAM) for faster re-loading of modified/custom worlds.
 - **Vanilla / Paper PvP combat & knockback parity + low-ping feel** (immediate combat/knockback flush, tighter tick-boundary coalescing, `TCP_NODELAY` verification, knockback parity tuning).

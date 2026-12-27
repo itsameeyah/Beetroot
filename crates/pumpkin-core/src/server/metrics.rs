@@ -238,7 +238,11 @@ impl TpsBarManager {
         let (tx_bps, rx_bps) = server.bandwidth.rates();
         let color = bar_color_for_mspt(mspt);
         let text_color = text_color_for_mspt(mspt);
-        let health = (mspt as f32 / 50.0).clamp(0.0, 1.0);
+        let health = if mspt.is_finite() {
+            (mspt as f32 / 50.0).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
         let title = TextComponent::text("TPS: ")
             .add_child(TextComponent::text(format!("{tps:.1}")).color_named(text_color))
             .add_child(TextComponent::text(" | MSPT: ").color_named(NamedColor::Gray))

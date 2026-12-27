@@ -3381,8 +3381,9 @@ impl Player {
             return;
         };
         entity.velocity.store(velocity);
-        entity.velocity_dirty.store(true, Ordering::SeqCst);
+        entity.velocity_dirty.store(false, Ordering::SeqCst);
         self.send_own_velocity(velocity);
+        entity.send_velocity_to_watchers();
     }
 
     /// Server motion to the own client. For Bedrock -> tagged with the last processed input tick.
@@ -3633,6 +3634,23 @@ impl Player {
         }
         let gravity_ratio = 0.08 / gravity;
         (80.0 * gravity_ratio.max(1.0)).ceil() as i32
+    }
+
+    /// Number of initial chunks around a newly joining player that receive first-dibs
+    /// priority in the global chunk bandwidth pacer (a 7x7 ring = 49 chunks).
+    pub const INITIAL_SPAWN_PRIORITY_CHUNKS: usize = 49;
+
+    /// Returns `true` while this player is still downloading their initial spawn ring.
+    #[must_use]
+    pub fn needs_initial_spawn_chunks(&self) -> bool {
+        if matches!(self.client.as_ref(), ClientPlatform::SimulatedPlayer(_)) {
+            return false;
+        }
+        let vd = std::num::NonZeroUsize::from(self.watched_section.load().view_distance).get();
+        let target = Self::INITIAL_SPAWN_PRIORITY_CHUNKS.min(vd * vd * 3);
+        self.chunk_sender
+            .try_lock()
+            .is_ok_and(|s| s.sent_chunks_count() < target)
     }
 
     /// Inbound packets go first, for all players, so every tick sees this tick's moves.

@@ -16,6 +16,9 @@ impl CommandExecutor for ReloadExecutor {
     fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
         match pumpkin_config::beetroot::reload() {
             Ok(_cfg) => {
+                if let Some(server) = context.source.server.as_ref() {
+                    server.voice_server.on_config_reload(server);
+                }
                 let path = pumpkin_config::beetroot::config_path();
                 context.source.send_message(
                     TextComponent::text(format!(

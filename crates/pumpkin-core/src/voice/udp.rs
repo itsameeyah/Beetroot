@@ -217,6 +217,9 @@ fn handle_datagram(
     cfg: &BeetrootVoiceChatConfig,
     scratch: &mut WorkerScratch,
 ) {
+    if !cfg.enabled {
+        return;
+    }
     let state = &voice_server.state;
     let Ok((outer_id, encrypted)) = parse_outer_client_datagram(raw) else {
         return;
@@ -280,8 +283,10 @@ fn handle_datagram(
             handle_connection_check(socket, voice_server, server, &conn, src_addr, scratch);
         }
         UdpClientPacket::KeepAlive => {
-            conn.last_keep_alive_ms
-                .store(unix_time_ms(), Ordering::Relaxed);
+            if conn.connected.load(Ordering::Acquire) {
+                conn.last_keep_alive_ms
+                    .store(unix_time_ms(), Ordering::Relaxed);
+            }
         }
         UdpClientPacket::Ping { id, timestamp } => {
             handle_ping(socket, state, server, &conn, id, timestamp, scratch);
@@ -358,6 +363,9 @@ fn handle_connection_check(
     src_addr: SocketAddr,
     scratch: &mut WorkerScratch,
 ) {
+    if !conn.authenticated.load(Ordering::Acquire) {
+        return;
+    }
     conn.set_addr(src_addr);
     conn.last_keep_alive_ms
         .store(unix_time_ms(), Ordering::Relaxed);
@@ -377,8 +385,9 @@ fn handle_connection_check(
         let voice_server = voice_server.clone();
         let server_clone = server.clone();
         let player_uuid = conn.player_uuid;
+        let connection_id = conn.connection_id;
         server.spawn_task(async move {
-            voice_server.on_udp_connected(player_uuid, &server_clone);
+            voice_server.on_udp_connected(player_uuid, connection_id, &server_clone);
         });
     }
 }
@@ -392,6 +401,9 @@ fn handle_ping(
     timestamp: i64,
     scratch: &mut WorkerScratch,
 ) {
+    if !conn.connected.load(Ordering::Acquire) {
+        return;
+    }
     if let Some((_, pending)) = state.pending_pings.remove(&id) {
         let rtt_ms = unix_time_ms().saturating_sub(pending.sent_at_ms);
         let requester_uuid = pending.requester_uuid;
@@ -722,15 +734,27 @@ fn apply_crowd_scaling(
     base_distance: f64,
     recipients: &mut Vec<(Arc<VoiceConnection>, f64)>,
 ) -> f32 {
+    if !base_distance.is_finite() || base_distance <= 0.0 {
+        return 0.0;
+    }
     if !cfg.crowd_scaling_enabled || recipients.len() <= cfg.crowd_start_listeners {
         return base_distance as f32;
     }
 
     let start = cfg.crowd_start_listeners;
-    let max_listeners = cfg.crowd_max_listeners.max(start + 1);
-    let factor = ((recipients.len() - start) as f64 / (max_listeners - start) as f64)
-        .clamp(0.0, 1.0);
-    let min_distance = cfg.crowd_min_distance.clamp(0.0, base_distance.max(0.0));
+    let max_listeners = cfg.crowd_max_listeners.max(start.saturating_add(1));
+    let span = max_listeners.saturating_sub(start);
+    let factor = if span == 0 {
+        1.0
+    } else {
+        ((recipients.len() - start) as f64 / span as f64).clamp(0.0, 1.0)
+    };
+    let raw_min = if cfg.crowd_min_distance.is_finite() {
+        cfg.crowd_min_distance
+    } else {
+        0.0
+    };
+    let min_distance = raw_min.clamp(0.0, base_distance);
     let effective_distance = base_distance - factor * (base_distance - min_distance);
     let effective_sq = effective_distance * effective_distance;
 

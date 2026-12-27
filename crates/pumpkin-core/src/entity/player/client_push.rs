@@ -306,24 +306,24 @@ mod tests {
     fn watcher_velocity_filter_suppresses_micro_pushes() {
         let zero = Vector3::default();
         assert!(!should_broadcast_player_velocity(
-            Vector3::new(0.02, 0.0, 0.0),
+            Vector3::new(0.25, 0.0, 0.0),
             zero
         ));
         assert!(!should_broadcast_player_velocity(
-            Vector3::new(0.049, 0.0, 0.0),
+            Vector3::new(0.39, 0.0, 0.0),
             zero
         ));
         assert!(should_broadcast_player_velocity(
-            Vector3::new(0.06, 0.0, 0.0),
+            Vector3::new(0.45, 0.0, 0.0),
             zero
         ));
         assert!(should_broadcast_player_velocity(
             zero,
-            Vector3::new(0.06, 0.0, 0.0)
+            Vector3::new(0.45, 0.0, 0.0)
         ));
         assert!(!should_broadcast_player_velocity(
             zero,
-            Vector3::new(0.03, 0.0, 0.0)
+            Vector3::new(0.25, 0.0, 0.0)
         ));
     }
 
