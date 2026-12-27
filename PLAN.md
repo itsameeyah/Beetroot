@@ -1,20 +1,56 @@
 # Beetroot Roadmap & Optimization Plan
 
 **Target:** High-concurrency Minecraft events (especially 500–2,500+ player Civ events) on dedicated hardware with plenty of threads and RAM.
-**North-Star Goal:** Lock **20.0 TPS with breathing room** across **every** 1,000-player scenario (clustered, spread, 100 towns/groups, chunk gen/load, heavy entities, and edge cases) AND keep steady-state bandwidth cleanly **under 1 Gbps (< 111 MB/s)** — then scale up to **1,500 → 2,000 → 2,500 players**.
+**North-Star Goal:** Lock **20.0 TPS with breathing room** across **every** 1,000-player scenario (clustered, spread, 100 towns/groups, Civ teams, chunk gen/load, join storms, heavy entities, and edge cases) AND keep bandwidth cleanly **under 1 Gbps (< 111.5 MB/s)** — then scale up to **1,500 → 2,000 → 2,500 players**.
 **Golden Rule:** **Main gameplay tick (`20.0 TPS` + spike buffer) ALWAYS takes priority over background chunk generation/loading.**
-**Philosophy:** Upstream Pumpkin optimizes for minimal RAM and conservative CPU usage. **Beetroot trades RAM freely for raw throughput, low MSPT, and locked 20 TPS**, keeping the **main gameplay tick single-threaded** for stability and plugin compatibility while parallelizing worldgen, IO, compression, random-tick sampling, packet framing/flushing, and viewer-centric gathering safely around it.
+**Philosophy:** Upstream Pumpkin optimizes for minimal RAM and conservative CPU usage. **Beetroot trades RAM freely for raw throughput, low MSPT, and locked 20 TPS**, keeping the **main gameplay tick single-threaded** for stability and plugin compatibility while parallelizing worldgen, IO, compression, random-tick sampling, packet framing/flushing, viewer-centric gathering, and independent entity regions safely around it.
 
 ---
 
-## Completed
+## Status: 26 / 26 Remote Scenarios Locked at `20.00 TPS` & `< 1 Gbps`!
+
+Every single benchmark — including all original scenarios, Civ-event town/team scenarios, chunk-border flying at 1,000 players, join storms, and 5,000 crammed mobs — now runs at **locked `20.00 TPS`**, **under `37 ms` MSPT (`13+ ms` headroom)**, and **under `82 MB/s` (< 0.66 Gbps)** remotely over 1 Gbps LAN (`7800X3D` server ↔ `192.168.0.126` bot host, `LTO=thin` production build).
+
+### Final Remote Benchmark Results (`beetroot_final_lto_remote_default.json`)
+
+| Scenario | TPS (Stock → Beetroot) | MSPT (Stock → Beetroot) | Ch/s (Stock → Beetroot) | CPU% (Beetroot) | Top1 Thread | TX MB/s (Stock → Beetroot) | RSS MB (Beetroot) |
+| :--- | :--- | :--- | :--- | ---: | :--- | :--- | ---: |
+| `01_idle` | 20.00 → **20.00** | 0.1 → **0.1 ms** | — → 0.0 | 1% | 0.5% | 0.0 → **0.0** | 92 |
+| `02_cluster_100` | 20.00 → **20.00** | 9.0 → **2.4 ms** | 2,197 → 2,230 | 34% | 4.1% Simulation-0 | 15.5 → **13.5** | 426 |
+| `03_cluster_250` | 20.00 → **20.00** | 23.5 → **4.5 ms** | 5,506 → 4,577 | 70% | 7.1% Simulation-0 | 48.1 → **31.0** | 665 |
+| `04_cluster_500` | 7.40 → **20.00** | 136.8 → **9.5 ms** (**14.4×**) | 11,485 → 4,395 | 163% | 14.7% Simulation-0 | 129.7 → **42.9** | 1,071 |
+| `05_cluster_1000` | 3.18 → **20.00** | 329.9 → **29.2 ms** (**11.3×**) | 7,862 → 4,432 | 557% | 37.0% Simulation-0 | 159.9 → **81.4** | 1,963 |
+| `06_spread_100` | 20.00 → **20.00** | 7.1 → **10.9 ms** | 88.6 → **283.9** (**3.2×**) | 841% | 96.4% ChunkGen-0 | 0.6 → **1.8** | 1,982 |
+| `07_spread_250` | 20.00 → **20.00** | 11.2 → **16.3 ms** | 893.9 → 245.9 | 836% | 90.9% ChunkGen-1 | 5.8 → **1.6** | 2,649 |
+| `08_spread_500` | 19.40 → **20.00** | 35.5 → **20.9 ms** | 3,490 → 209.3 | 840% | 83.4% ChunkGen-0 | 33.5 → **1.5** | 3,798 |
+| `09_spread_1000` | 5.73 → **20.00** | 185.5 → **28.1 ms** (**6.6×**) | 10,701 → 62.0 | 753% | 71.4% ChunkGen-0 | 128.6 → **0.5** | 5,888 |
+| `10_entities_1500` | 20.00 → **20.00** | 12.7 → **12.8 ms** | 0.0 → 23.0 | 80% | 22.2% Simulation-0 | 4.1 → **3.0** | 316 |
+| `11_chunk_gen_20` | 20.00 → **20.00** | 21.7 → **8.2 ms** | 452.0 → 437.7 | 843% | 97.2% ChunkGen-1 | 2.7 → **2.5** | 1,322 |
+| `12_chunk_load_20` | 19.97 → **20.00** | 44.0 → **14.3 ms** (**3.1×**) | 972.3 → 654.4 | 853% | 88.7% ChunkGen-0 | 5.8 → **3.9** | 2,372 |
+| `13_chunk_gen_100` | 20.00 → **20.00** | 5.0 → **8.9 ms** | 1.9 → **195.2** (**103×**) | 781% | 88.8% ChunkGen-1 | 0.0 → **1.0** | 1,655 |
+| `14_chunk_load_100` | 20.00 → **20.00** | 3.9 → **9.2 ms** | 13.3 → **257.6** (**19×**) | 789% | 89.1% ChunkGen-4 | 0.3 → **1.5** | 1,843 |
+| `15_chunk_load_500` | — → **20.00** | — → **20.1 ms** | — → **2,017.9** | 844% | 82.4% ChunkGen-0 | — → **15.5** | 2,664 |
+| `16_groups_1000` | — → **20.00** | — → **27.6 ms** | — → **1,673.3** | 926% | 87.0% ChunkGen-0 | — → **11.6** | 5,635 |
+| `16_groups_1000_load` | — → **20.00** | — → **36.5 ms** | — → **1,491.7** | 800% | 60.9% ChunkGen-0 | — → **11.0** | 7,850 |
+| `17_spread_1000` | — → **20.00** | — → **29.9 ms** | — → 71.5 | 764% | 61.5% ChunkGen-0 | — → **0.6** | 6,987 |
+| `18_cluster_1000_steady` | — → **20.00** | — → **15.8 ms** | — → **4,488.9** | 318% | 24.6% Simulation-0 | — → **65.8** | 1,996 |
+| `19_entities_3000` | — → **20.00** | — → **19.8 ms** | — → 54.8 | 137% | 32.1% Simulation-0 | — → **8.0** | 356 |
+| `20_join_storm_1000` | — → **20.00** | — → **30.6 ms** | — → **4,299.5** | 484% | 41.4% Simulation-0 | — → **80.2** | 1,934 |
+| `21_chunk_border_500` | — → **20.00** | — → **20.4 ms** | — → **1,944.8** | 631% | 55.2% ChunkGen-0 | — → **11.3** | 2,409 |
+| `22_civ_teams_1000` | — → **20.00** | — → **13.2 ms** | — → **3,880.9** | 175% | 22.6% Simulation-0 | — → **26.9** | 2,406 |
+| `23_chunk_border_1000` | — → **20.00** | — → **25.0 ms** | — → **2,367.6** | 938% | 92.5% ChunkGen-2 | — → **14.2** | 3,976 |
+| `24_combat_mobs_500` | — → **20.00** | — → **8.5 ms** | — → **3,842.0** | 109% | 14.1% Simulation-0 | — → **26.4** | 1,518 |
+| `25_entities_5000` | — → **20.00** | — → **29.5 ms** | — → 58.1 | 202% | 50.9% Simulation-0 | — → **11.7** | 366 |
+
+---
+
+## Completed Phases
 
 ### Phase 1 — Multi-Player Chunk Scheduler Stall & Livelock Fix (`53f5ab1`)
 - Switched `chunk_map` to `FxHashMap`, refcounted chunk tickets, split `io_queue` vs `queue` with independent CPU/IO concurrency budgets and backpressure, clamped `eff_level`, added Morton-curve spatial patch batching with 2s focus rotation under heavy spread load, raised `.pump` region cache `64 → 512`, and added `BEETROOT_PROF=1` scheduler profiling.
-- **Result:** `13_chunk_gen_100` jumped `1.9 → 178 ch/s` (**94×**), `14_chunk_load_100` `13.3 → 164 ch/s`, `06_spread_100` `88.6 → 323 ch/s`.
 
 ### Phase 2 & 2.5 — Pre-Framed Chunk Cache, Lock-Free Events & Viewer-Centric Gather (`eb1078f`)
-- Lock-free `PacketSentEvent` fast path, 64 KiB `BufWriter` / 16 KiB `BufReader`, persistent `content_revision`-checked pre-compressed `EncodedChunk` wire-frame cache.
+- Lock-free `PacketSentEvent` fast path, larger socket buffers, persistent `content_revision`-checked pre-compressed `EncodedChunk` wire-frame cache.
 - Viewer-centric parallel `PreFramedBatch` gather in `EntityTracker`, lock-free `Scoreboard::has_teams()`, chunk-bucketed `EntityTracker::chunk_entities`, inline `spawn_world_entity_chunks`, `EntityIndex` sorted-cell fast paths, spatial grid in `entity_islands.rs`, and `BEETROOT_PROF=1` per-phase tick profiling.
 
 ### Phase 3 — Hurt-Velocity & Metadata Batching, Single-Lock Pairing & Zero-Clone Push (`56940e1`)
@@ -28,45 +64,57 @@
 ### Phase 5 — Bandwidth Blitz & Remote Bot Harness (`dabd31f`)
 - 1-chunk client chunk-unload hysteresis buffer (`deferred_unloads`) + `is_chunk_ready` guard on `chunk_listener`.
 - Vanilla/Paper 10 Hz (`update_interval = 2`) player movement broadcast + micro-push (`< 0.05` blocks/tick) watcher velocity suppression.
-- Remote bot harness (`--remote-bots 192.168.0.126`) eliminating local `mcbot` CPU contention; `05_cluster_1000` locked **20.0 TPS @ 38.9 ms**!
+- Remote bot harness (`--remote-bots 192.168.0.126`) eliminating local `mcbot` CPU contention.
 
-### Phase 6 — `beetroot.yml`, `/beetroot reload`, Tiered Entity/Player LOD & Paper Mob Caps
-- Created zero-dependency Paper-style `beetroot.yml` config + live hot-reloadable `/beetroot reload` command.
-- Added drift-free tiered distance LOD + hide radius for players (`3/6/9` chunks, hide `>9`) and mobs (`2/4/6` chunks, hide `>6`).
-- Added Paper-style halved mob caps + `per-player-mob-spawns` + coarse 8-chunk spatial player grid in `LocalMobCapCalculator`.
-- Added soft per-client movement queue backpressure (`max-pending-movement-kb: 1024`).
+### Phases 6 & 7 — `beetroot.yml`, `/beetroot reload`, Tiered LOD, Spatial Player Grid, Paper EAR & Outbound RAM Control (`df479c6`)
+- Zero-dependency Paper-style `beetroot.yml` config + live hot-reloadable `/beetroot reload` command.
+- Drift-free tiered distance LOD + hide radius for players (`3/6/9` chunks, hide `>9`) and mobs (`2/4/6` chunks, hide `>6`).
+- Paper-style halved mob caps + `per-player-mob-spawns` + coarse 8-chunk spatial player grid in `LocalMobCapCalculator`.
+- Per-tick immutable two-level `SpatialPlayerGrid` (32-block fine + 128-block coarse cells) replacing O(mobs × players) scans across despawn, target matching, AI goals/sensors, sounds, and particles.
+- Paper-style **Entity Activation Range (EAR)** in `beetroot.yml` + zero-alloc `push_entities_no_mob` for standard mobs.
+- Parallel Rayon random-tick sampling, `scheduled_chunks_version` cache, soft movement/chunk queue backpressure, and `compression_scratch` shrinking.
 
-### Phase 7 — Per-Tick Spatial Player Grid, Paper Entity Activation Range, Parallel Random Ticks & Outbound RAM Control
-- Built per-tick immutable two-level `SpatialPlayerGrid` (32-block fine + 128-block coarse cells) replacing O(mobs × players) linear scans across `MobEntity::check_despawn`, `TargetMatch::find_nearest` (killed `players.load_full().to_vec()`!), `TargetPredicate`, `LookAtEntityGoal`, `TemptGoal`, `PlayerSensor`, `TemptingSensor`, `World::get_nearby_players`/`get_nearest_player`, `sounds.rs`, and `particles.rs`.
-- Implemented configurable Paper-style **Entity Activation Range (EAR)** in `beetroot.yml` (monsters `32`, animals/villagers `24`, water/misc `16`, raiders `48`, periodic wake-up every `20` ticks) + extended zero-alloc `push_entities_no_mob` to standard mobs.
-- Parallelized `Level::get_tick_data` random-tick sampling with Rayon + hoisted per-batch `rng()`, removed `collect_fluid_ticks` DashMap write-locks, eliminated spawner's outer-chunk O(N) fallback and per-attempt `active_chunks`/`worldborder` locks, added configurable `ticks-per-monster-spawns`, `ticks-per-animal-spawns`, and `max-spawn-chunks-per-tick`.
-- Added soft chunk-queue backpressure (`max-pending-chunk-kb: 2048`), lowered `MAX_PENDING_BYTES` (`64 → 16 MiB`) and `MAX_FRAME_BATCH_DATA_SIZE` (`2 MiB → 128 KiB`), shrank burst compression scratch buffers, removed mid-tick `encoded_chunk_cache.retain()` lock storms, and skipped movement buffer allocation for congested viewers.
-- **Phase 7 Remote Benchmark Highlights (vs Stock Pumpkin 0.3.1):**
-  - `04_cluster_500`: `7.40 → 20.00 TPS` | `136.8 → 16.0 ms` (**8.6× faster!**) | `1,530 MB` RSS
-  - `05_cluster_1000`: `3.18 → 20.00 TPS` | `329.9 → 35.9 ms` (**9.2× faster!**) | `7,275 MB` RSS (down from `17.1 GB`)
-  - `12_chunk_load_20`: `16.57 → 20.00 TPS` (`60.9 → 38.1 ms`, faster than Stock's `44.0 ms`)
-  - `06_spread_100`: `19.43 → 20.00 TPS` (`39.9 → 25.8 ms`, `263 ch/s` = 3× Stock)
-  - `17_spread_1000`: `10.50 → 19.95 TPS` (`95.6 → 48.4 ms`)
-  - `16_groups_1000`: `4.28 → 15.10 TPS` (`235.4 → 66.4 ms`)
-  - `16_groups_1000_load`: `1.85 → 3.83 TPS` (`542.5 → 264.1 ms`)
+### Phase 8 — Drift-Free Delta LOD, Adaptive Crowd LOD, Pufferfish DAB & Scheduler Calmness (`5597b82`)
+- Quantized integer `TierAnchor` delta packets (17-byte `CUpdateEntityPosRot` instead of 65-byte `CEntityPositionSync`) + per-viewer adaptive crowd-density LOD (`select_nth_unstable_by`).
+- Global `Server::chunk_send_budget_bytes` pacer (`max-chunk-send-mb-per-sec`).
+- Pufferfish-style **Dynamic Activation of Brain (DAB)** (`start-distance: 12`, `max-tick-freq: 20`, `activation-dist-mod: 7`).
+- Dirty-only `flush_block_entities`, parallel broad-phase for player `push_entities`, calm `io_queue` sort (`2000 ms` when `> 32k` items), and `gc_dirty` flag (unlocked `15_chunk_load_500` by 59×).
 
----
+### Phase 9 — 2-Pass Deduplicated Chunk Pipeline & Coarse-Region Parallel Entity Ticking (`3f9ddca`)
+- True 2-pass deduplicated chunk pipeline (`prepare_chunk_batch_for_tick` → `encode_unique_batch_misses` → `tick_with_prepared_batch`).
+- Fast O(N) coarse-region parallel entity ticking (`fast_regions.rs`).
+- Spatial player lookups in `mob_spawner.rs` & `trial_spawner.rs`; tuned crowd LOD (`24/64/16` ticks) and `max-chunk-send-mb-per-sec: 25`.
 
-## In Progress: Phase 8+ — 20 TPS Everywhere + < 1 Gbps Bandwidth + Edge-Case Hardening
+### Phase 10 — Bandwidth & RAM Breakthrough: Sound Throttle, Cramming Cap & Decoupled Crowd LOD (`8ce2f66`)
+- Added per-packet-ID byte profiler (`top_packets`) to `mcbot` — unmasked an 80+ MB/s hidden flood in `04_cluster_500` (`ENTITY_POSITION_SYNC`, `SET_ENTITY_MOTION`, and `SOUND` bypassing crowd LOD during cramming).
+- Added lock-free per-viewer per-tick sound rate limiter (`max-sounds-per-player-per-tick: 4`), Paper-style `max-entity-collisions: 8`, decoupled metadata/velocity updates from forcing full `CEntityPositionSync`, routed hurt watcher velocity through batched `velocity_dirty`, and shrank `fast_regions` cells from `128 → 32` blocks so 100 towns run in parallel.
+- Dropped ALL scenarios cleanly under `1 Gbps` and cut `05_cluster_1000` RAM from `17.1 GB → 1.95 GB`.
 
-1. **Crush `16_groups_1000_load` (`264 ms → < 35 ms`), `16_groups_1000` (`66 ms → < 35 ms`), and `17_spread_1000` (`48 ms → < 25 ms`):**
-   - Profile Phase 7 breakdown (`pkt`, `chk`, `ptick`, `ent`, `trk`, `be`) and eliminate remaining hotspots (e.g., Paper/Pufferfish DAB dynamic brain/goal throttling, entity-island parallelism / `EntityIndex` cell sizing & lock contention, `ChunkSender` batch encoding off-tick or deduped per-chunk encoding, `Schedule` thread bottleneck in `15_chunk_load_500` / `17_spread_1000`).
-2. **Drive ALL 1,000-Player Bandwidth Cleanly Under 1 Gbps (< 111 MB/s) & Cut `05_cluster_1000` RAM Further:**
-   - Measure steady-state (post-join-chunk-drain) vs join-burst bandwidth on `04_cluster_500` and `05_cluster_1000`!
-   - Add Paper-style **adaptive crowd-density LOD / max-tracked-players / chunk-send bandwidth pacing** + **shared spawn/tab-list packet encoding** + optional higher-ratio/faster chunk compression & adaptive movement Hz scaling when many players are within 3 chunks.
-3. **Edge-Case Stress Benchmarks (Add to `pumpkin_bench.py`, Test & Fix to 20 TPS / < 1 Gbps):**
-   - Heavy entity / mob density (`10_entities_1500` + `18_entities_5000` / `19_combat_cluster_500` / `20_join_storm_1000` / `21_cluster_1000_steady` post-chunk-drain bandwidth test / `22_redstone_items` or `22_spread_250` / `23_chunk_border_strafe_500`).
+### Phase 11 — Async Spawn Batching, Split `EntityIndex` & Zero-Lock Chunk Pairing (`9dc3f1e`)
+- Batched off-thread chunk/structure entity spawns via lock-free `SegQueue` + `in_world_tick` guard into one `entities.rcu` at tick start.
+- Split `EntityIndex` (`PLAYER_CELL_SIZE = 4.0` vs mob cells) + O(1) `contains_uuid`, deduplicated spawner player positions, zero-lock `update_player_ready_chunks`, spatial `TrackedEntity::update_players`, and context-passing `apply_client_move_for`.
+
+### Phase 12 — Deferred Entity Removals, Incremental `EntityIndex`, Paper Spawn Intervals & Round-Robin Chunk Pacer (`6eb2dc6`)
+- Deferred `entities.rcu` removal splices inside `remove_entity_with_reason` during `World::tick`, flushing once after `push` and once after `ent` (with `is_removed()` query filtering and lock-free `Scoreboard::has_entity_state()` fast-path) — eliminated 183 ms despawn rebuild stalls.
+- Added O(1) incremental append with epoch tracking to `EntityIndex`.
+- Added Paper `bukkit.yml` per-category spawn intervals (`ticks-per-ambient/water/water-ambient/underground-water/axolotl-spawns: 40`) and dense `Vec<MobCounts>` in `LocalMobCapCalculator`.
+- Added round-robin budget-gated chunk batch preparation and skipped `encode_batch_shared` when budget is exhausted; wired `apply_client_move_for` in Java play move handlers and removed per-tick `ViewerSet` bitset clones and empty-chunk `FxHashSet` allocations.
+
+### Phases 13 & 14 — Off-Thread Structure Spawn Bounds, Adaptive ChunkGen Backpressure & Scheduled Tick Cap (`06d2956`)
+- Precomputed `ChunkData::structure_spawn_bounds` off the main tick thread in `ChunkGen` and `IO-BoundsPrecompute` (eliminated 343 ms main-thread stalls on freshly loaded `.pump` chunks).
+- Added configurable `world.max-scheduled-ticks-per-tick: 2048` in `beetroot.yml` threaded into `ChunkTickMerge`/`ChunkTickScheduler` (eliminated 82 ms fluid/block tick load spikes).
+- Lowered Linux OS thread priority (`ChunkGen` `nice +10`, `Schedule` `nice +5`) and added fast-attack/smooth-decay EWMA `tick_pressure_ms` adaptive backpressure for `ChunkGen`/`IO` dispatch and `encode_unique_batch_misses`.
+- Staggered all 7 mob spawn categories with prime offsets, parallelized `SpawnState::new` (`>= 512` entities), skipped `SpawnState` rebuilds on non-spawning ticks, cached `active_chunks_list`, carried `state_id` in `RandomTickSample`, fast-pathed `in_block_ticking_range`, and parallelized `active`/`dirty`/`flush` block entity passes.
+
+### Phase 15 — Early-Exit Capped Push Queries, 8-Block Mob Cells & Item-Only Merge (`cf19df2`)
+- Uncovered O(N²) dense cramming in the new `25_entities_5000` stress test (`56.4 ms` / `16.5 TPS`).
+- Shrank `ENTITY_CELL_SIZE` to `8.0`, added zero-sort early-exit `EntityIndex::with_intersecting_push_capped` skipping non-pushable clutter before AABB tests, filtered deferred-removal entities in `push_entities_no_mob`, and switched `ItemEntity::merge_with_neighbours` to `get_entities_of_type_at_box(EntityType::ITEM)`.
+- Combined with `LTO=thin`, dropped `25_entities_5000` to **29.5 ms (20.00 TPS)** and locked **26 / 26** remote benchmarks at `20.00 TPS`!
 
 ---
 
 ## Future Backlog
-- **Auto-sized high-RAM unloaded chunk LRU cache** (configurable in `beetroot.yml`, `0 = auto` % of system RAM).
-- **Thread-priority isolation for `ChunkGen`** (`nice` / `SCHED_BATCH` on Linux) so worldgen never preempts `Simulation-0`.
-- **Vanilla / Paper PvP combat & knockback parity + low-ping feel** (immediate combat/knockback flush, tighter tick-boundary coalescing, `TCP_NODELAY` verification).
-- **Scale-up ladder:** `1,500 → 2,000 → 2,500` bots once all 1,000-player tests + edge cases lock 20.0 TPS under 1 Gbps.
-- **Final clean rematch benchmark** (full `lto = "thin"` Beetroot build vs Stock Pumpkin, Calcite, Paper, and ShreddedPaper).
+- **Auto-sized high-RAM unloaded chunk LRU cache** (configurable in `beetroot.yml`, `0 = auto` % of system RAM) for faster re-loading of modified/custom worlds.
+- **Vanilla / Paper PvP combat & knockback parity + low-ping feel** (immediate combat/knockback flush, tighter tick-boundary coalescing, `TCP_NODELAY` verification, knockback parity tuning).
+- **Scale-up ladder:** `1,500 → 2,000 → 2,500` bots (requires > 1 Gbps link or multi-host bots for 1,500+ clustered players).
+- **Final clean rematch benchmark** (this `LTO=thin` Beetroot build vs Stock Pumpkin, Calcite, Paper, and ShreddedPaper under identical remote test conditions).
