@@ -95,7 +95,7 @@ pub struct PendingConnection {
     /// Whether `CFinishConfig` was sent. `SAcknowledgeFinishConfig` is only valid after it.
     pub finish_config_sent: bool,
     /// For the connection packet events.
-    server: Weak<Server>,
+    pub(super) server: Weak<Server>,
 }
 
 impl PendingConnection {
@@ -135,8 +135,8 @@ impl PendingConnection {
             version: AtomicCell::new(CURRENT_MC_VERSION),
             connection_state: AtomicCell::new(ConnectionState::HandShake),
             close_token: CancellationToken::new(),
-            network_writer: TCPNetworkEncoder::new(BufWriter::new(write)),
-            network_reader: TCPNetworkDecoder::new(BufReader::new(read)),
+            network_writer: TCPNetworkEncoder::new(BufWriter::with_capacity(64 * 1024, write)),
+            network_reader: TCPNetworkDecoder::new(BufReader::with_capacity(16 * 1024, read)),
             gameprofile: None,
             config: None,
             brand: None,

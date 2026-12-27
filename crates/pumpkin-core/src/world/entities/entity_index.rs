@@ -62,6 +62,69 @@ impl CellRange {
     }
 }
 
+fn push_sorted(bucket: &mut Vec<usize>, slot: usize) {
+    if bucket.last().is_none_or(|&last| last < slot) {
+        bucket.push(slot);
+    } else {
+        let pos = bucket.partition_point(|&member| member < slot);
+        if bucket.get(pos) != Some(&slot) {
+            bucket.insert(pos, slot);
+        }
+    }
+}
+
+fn remove_sorted(bucket: &mut Vec<usize>, slot: usize) {
+    if let Ok(pos) = bucket.binary_search(&slot) {
+        bucket.remove(pos);
+    }
+}
+
+fn update_cell_membership(
+    cells: &mut FxHashMap<Cell, Vec<usize>>,
+    oversized: &mut Vec<usize>,
+    slot: usize,
+    previous: Option<CellRange>,
+    next: Option<CellRange>,
+) {
+    match (previous, next) {
+        (Some(prev), Some(nxt)) => {
+            for cell in prev.cells() {
+                if !nxt.contains(cell)
+                    && let Some(members) = cells.get_mut(&cell)
+                {
+                    remove_sorted(members, slot);
+                    if members.is_empty() {
+                        cells.remove(&cell);
+                    }
+                }
+            }
+            for cell in nxt.cells() {
+                if !prev.contains(cell) {
+                    push_sorted(cells.entry(cell).or_default(), slot);
+                }
+            }
+        }
+        (Some(prev), None) => {
+            for cell in prev.cells() {
+                if let Some(members) = cells.get_mut(&cell) {
+                    remove_sorted(members, slot);
+                    if members.is_empty() {
+                        cells.remove(&cell);
+                    }
+                }
+            }
+            push_sorted(oversized, slot);
+        }
+        (None, Some(nxt)) => {
+            remove_sorted(oversized, slot);
+            for cell in nxt.cells() {
+                push_sorted(cells.entry(cell).or_default(), slot);
+            }
+        }
+        (None, None) => {}
+    }
+}
+
 #[derive(Default)]
 struct Index {
     registry: Weak<Registry>,
@@ -122,10 +185,10 @@ impl Index {
     fn insert(&mut self, slot: usize, range: Option<CellRange>) {
         if let Some(range) = range {
             for cell in range.cells() {
-                self.cells.entry(cell).or_default().push(slot);
+                push_sorted(self.cells.entry(cell).or_default(), slot);
             }
         } else {
-            self.oversized.push(slot);
+            push_sorted(&mut self.oversized, slot);
         }
     }
 
@@ -139,22 +202,8 @@ impl Index {
         if previous == next {
             return;
         }
-        if let Some(previous) = previous {
-            for cell in previous.cells() {
-                if let std::collections::hash_map::Entry::Occupied(mut entry) =
-                    self.cells.entry(cell)
-                {
-                    entry.get_mut().retain(|member| *member != slot);
-                    if entry.get().is_empty() {
-                        entry.remove();
-                    }
-                }
-            }
-        } else {
-            self.oversized.retain(|member| *member != slot);
-        }
+        update_cell_membership(&mut self.cells, &mut self.oversized, slot, previous, next);
         self.ranges[slot] = next;
-        self.insert(slot, next);
     }
 
     fn intersects(&self, slot: usize, area: &BoundingBox) -> bool {
@@ -181,23 +230,35 @@ impl Index {
         let Some(range) = CellRange::of(area) else {
             return (0..self.types.len()).filter(matches).collect();
         };
-        let mut slots: Vec<usize> = self.oversized.iter().copied().filter(matches).collect();
+        let mut slots = Vec::new();
+        let has_oversized = if self.oversized.is_empty() {
+            false
+        } else {
+            slots.extend(self.oversized.iter().copied().filter(matches));
+            !slots.is_empty()
+        };
+        let mut cell_hits = 0usize;
         if range.count() <= self.cells.len() as u64 {
             for cell in range.cells() {
                 if let Some(members) = self.cells.get(&cell) {
+                    cell_hits += 1;
                     slots.extend(members.iter().copied().filter(matches));
                 }
             }
         } else {
             for (&cell, members) in &self.cells {
                 if range.contains(cell) {
+                    cell_hits += 1;
                     slots.extend(members.iter().copied().filter(matches));
                 }
             }
         }
-        // Keep the registry order, including entities spanning several cells.
-        slots.sort_unstable();
-        slots.dedup();
+        // Individual cell buckets and `oversized` are kept strictly sorted and unique.
+        if (cell_hits > 1 || (has_oversized && cell_hits > 0)) && slots.len() > 1 {
+            // Keep the registry order, including entities spanning several cells.
+            slots.sort_unstable();
+            slots.dedup();
+        }
         slots
     }
 }
@@ -241,10 +302,10 @@ impl PlayerIndex {
     fn insert(&mut self, slot: usize, range: Option<CellRange>) {
         if let Some(range) = range {
             for cell in range.cells() {
-                self.cells.entry(cell).or_default().push(slot);
+                push_sorted(self.cells.entry(cell).or_default(), slot);
             }
         } else {
-            self.oversized.push(slot);
+            push_sorted(&mut self.oversized, slot);
         }
     }
 
@@ -258,22 +319,8 @@ impl PlayerIndex {
         if previous == next {
             return;
         }
-        if let Some(previous) = previous {
-            for cell in previous.cells() {
-                if let std::collections::hash_map::Entry::Occupied(mut entry) =
-                    self.cells.entry(cell)
-                {
-                    entry.get_mut().retain(|member| *member != slot);
-                    if entry.get().is_empty() {
-                        entry.remove();
-                    }
-                }
-            }
-        } else {
-            self.oversized.retain(|member| *member != slot);
-        }
+        update_cell_membership(&mut self.cells, &mut self.oversized, slot, previous, next);
         self.ranges[slot] = next;
-        self.insert(slot, next);
     }
 
     fn intersects(&self, slot: usize, area: &BoundingBox) -> bool {
@@ -284,22 +331,33 @@ impl PlayerIndex {
         let Some(range) = CellRange::of(area) else {
             return (0..self.bounds.len()).collect();
         };
-        let mut slots: Vec<usize> = self.oversized.clone();
+        let mut slots = if self.oversized.is_empty() {
+            Vec::new()
+        } else {
+            self.oversized.clone()
+        };
+        let has_oversized = !slots.is_empty();
+        let mut cell_hits = 0usize;
         if range.count() <= self.cells.len() as u64 {
             for cell in range.cells() {
                 if let Some(members) = self.cells.get(&cell) {
+                    cell_hits += 1;
                     slots.extend(members.iter().copied());
                 }
             }
         } else {
             for (&cell, members) in &self.cells {
                 if range.contains(cell) {
+                    cell_hits += 1;
                     slots.extend(members.iter().copied());
                 }
             }
         }
-        slots.sort_unstable();
-        slots.dedup();
+        // Individual cell buckets and `oversized` are kept strictly sorted and unique.
+        if (cell_hits > 1 || (has_oversized && cell_hits > 0)) && slots.len() > 1 {
+            slots.sort_unstable();
+            slots.dedup();
+        }
         slots
     }
 }

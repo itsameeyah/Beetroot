@@ -132,6 +132,9 @@ impl Dirtiable for ChunkData {
     #[inline]
     fn mark_dirty(&self, flag: bool) {
         self.dirty.store(flag, Ordering::Relaxed);
+        if flag {
+            self.content_revision.fetch_add(1, Ordering::Release);
+        }
     }
 
     #[inline]
@@ -895,6 +898,7 @@ impl ChunkData {
             block_ticks: chunk_ticks(block_ticks, position),
             fluid_ticks: chunk_ticks(fluid_ticks, position),
             block_entity_snapshot_revision: AtomicU64::new(0),
+            content_revision: AtomicU64::new(0),
             pending_block_entities: std::sync::Mutex::new(block_entities),
             light_engine: std::sync::Mutex::new(light_engine),
             light_populated: AtomicBool::new(light_correct),
@@ -1870,6 +1874,7 @@ impl ChunkData {
             block_ticks: chunk_ticks(block_ticks, position),
             fluid_ticks: chunk_ticks(fluid_ticks, position),
             block_entity_snapshot_revision: AtomicU64::new(0),
+            content_revision: AtomicU64::new(0),
             pending_block_entities: std::sync::Mutex::new(block_entities),
             light_engine: std::sync::Mutex::new(light_engine),
             light_populated: AtomicBool::new(light_correct),

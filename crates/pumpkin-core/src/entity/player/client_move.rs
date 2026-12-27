@@ -4,14 +4,10 @@ use std::sync::atomic::Ordering;
 use crate::block::entities::piston::PistonBlockEntity;
 use pumpkin_data::BlockDirection;
 use pumpkin_data::translation;
-use pumpkin_protocol::bedrock::client::CMovePlayer;
-use pumpkin_protocol::java::client::play::{
-    CEntityPositionSync, CHeadRot, CPlayerPosition, CSetCamera, CUpdateEntityPos,
-    CUpdateEntityPosRot, CUpdateEntityRot,
-};
+use pumpkin_protocol::java::client::play::{CPlayerPosition, CSetCamera};
 use pumpkin_protocol::java::server::play::SPlayerInput;
 use pumpkin_util::GameMode;
-use pumpkin_util::math::{vector3::Vector3, wrap_degrees};
+use pumpkin_util::math::{pack_degrees, vector3::Vector3, wrap_degrees};
 use pumpkin_util::text::TextComponent;
 
 use crate::entity::{EntityBase, MoverType};
@@ -52,10 +48,6 @@ impl Player {
 
     pub(crate) const fn clamp_vertical(pos: f64) -> f64 {
         pos.clamp(-2.0E7, 2.0E7)
-    }
-
-    fn packed_rot(degrees: f32) -> u8 {
-        (degrees * 256.0 / 360.0).rem_euclid(256.0) as u8
     }
 
     /// Vanilla `ServerGamePacketListenerImpl.handlePlayerInput`
@@ -327,13 +319,19 @@ impl Player {
         }
 
         let pos_changed = delta.length_squared() > 0.0;
+        let start_yaw = pack_degrees(entity.yaw.load());
+        let start_pitch = pack_degrees(entity.pitch.load());
+        let start_head_yaw = pack_degrees(entity.head_yaw.load());
         let rot_changed = self.look_changed(requested);
         self.apply_look(requested);
 
         if pos_changed || rot_changed {
-            self.broadcast_client_move(
+            self.queue_client_move(
                 last_pos,
                 pos,
+                start_yaw,
+                start_pitch,
+                start_head_yaw,
                 requested.on_ground,
                 pos_changed,
                 rot_changed,
@@ -388,9 +386,12 @@ impl Player {
         let last_pos = entity.pos.load();
         let pos = last_pos + movement;
         entity.set_pos(pos);
-        self.broadcast_client_move(
+        self.queue_client_move(
             last_pos,
             pos,
+            pack_degrees(entity.yaw.load()),
+            pack_degrees(entity.pitch.load()),
+            pack_degrees(entity.head_yaw.load()),
             entity.on_ground.load(Ordering::Relaxed),
             true,
             false,
@@ -438,13 +439,25 @@ impl Player {
 
     /// Look without position: teleport pending, movement locked or riding.
     pub(super) fn apply_and_broadcast_look(&self, requested: ClientMove) {
+        let entity = self.get_entity();
+        let start_yaw = pack_degrees(entity.yaw.load());
+        let start_pitch = pack_degrees(entity.pitch.load());
+        let start_head_yaw = pack_degrees(entity.head_yaw.load());
         let rot_changed = self.look_changed(requested);
         self.apply_look(requested);
         if rot_changed {
-            let entity = self.get_entity();
             let pos = entity.pos.load();
             let on_ground = entity.on_ground.load(Ordering::Relaxed);
-            self.broadcast_client_move(pos, pos, on_ground, false, true);
+            self.queue_client_move(
+                pos,
+                pos,
+                start_yaw,
+                start_pitch,
+                start_head_yaw,
+                on_ground,
+                false,
+                true,
+            );
         }
     }
 
@@ -478,79 +491,33 @@ impl Player {
         );
     }
 
-    fn broadcast_client_move(
+    #[allow(clippy::too_many_arguments)]
+    fn queue_client_move(
         &self,
         last_pos: Vector3<f64>,
         pos: Vector3<f64>,
+        start_yaw: u8,
+        start_pitch: u8,
+        start_head_yaw: u8,
         on_ground: bool,
         pos_changed: bool,
         rot_changed: bool,
     ) {
         let entity = self.get_entity();
-        let world = entity.world.load_full();
-        let entity_id = entity.entity_id;
-        let yaw = Self::packed_rot(entity.yaw.load());
-        let pitch = Self::packed_rot(entity.pitch.load());
-        let head = Self::packed_rot(entity.head_yaw.load());
-        let delta = pos - last_pos;
-
-        if pos_changed && delta.length_squared() >= 64.0 {
-            world.send_to_tracking_players_editioned(
-                entity,
-                &CEntityPositionSync::new(
-                    entity_id.into(),
-                    pos,
-                    Vector3::new(0.0, 0.0, 0.0),
-                    entity.yaw.load(),
-                    entity.pitch.load(),
-                    entity.head_yaw.load(),
-                    on_ground,
-                ),
-                &self.bedrock_move_packet(CMovePlayer::MODE_TELEPORT, on_ground, 0),
+        let world = entity.world.load();
+        if let Some(tracked) = world.entity_tracker.get_tracked_entity(entity.entity_id) {
+            tracked.record_player_move(
+                last_pos,
+                pos,
+                start_yaw,
+                start_pitch,
+                start_head_yaw,
+                on_ground,
+                pos_changed,
+                rot_changed,
             );
-            // Bedrock ignores head yaw on teleport -> a normal move re-asserts it
-            world.send_to_tracking_players_bedrock(
-                entity,
-                &self.bedrock_move_packet(CMovePlayer::MODE_NORMAL, on_ground, 0),
-            );
-        } else if pos_changed && rot_changed {
-            world.send_to_tracking_players_editioned(
-                entity,
-                &CUpdateEntityPosRot::new(
-                    entity_id.into(),
-                    packed_delta(last_pos, pos),
-                    yaw,
-                    pitch,
-                    on_ground,
-                ),
-                &self.bedrock_move_packet(CMovePlayer::MODE_NORMAL, on_ground, 0),
-            );
-        } else if pos_changed {
-            world.send_to_tracking_players_editioned(
-                entity,
-                &CUpdateEntityPos::new(entity_id.into(), packed_delta(last_pos, pos), on_ground),
-                &self.bedrock_move_packet(CMovePlayer::MODE_NORMAL, on_ground, 0),
-            );
-        } else if rot_changed {
-            world.send_to_tracking_players_editioned(
-                entity,
-                &CUpdateEntityRot::new(entity_id.into(), yaw, pitch, on_ground),
-                &self.bedrock_move_packet(CMovePlayer::MODE_NORMAL, on_ground, 0),
-            );
-        }
-
-        if rot_changed {
-            world.send_to_tracking_players(entity, &CHeadRot::new(entity_id.into(), head));
         }
     }
-}
-
-fn packed_delta(last_pos: Vector3<f64>, pos: Vector3<f64>) -> Vector3<i16> {
-    Vector3::new(
-        pos.x.mul_add(4096.0, -(last_pos.x * 4096.0)) as i16,
-        pos.y.mul_add(4096.0, -(last_pos.y * 4096.0)) as i16,
-        pos.z.mul_add(4096.0, -(last_pos.z * 4096.0)) as i16,
-    )
 }
 
 fn dismount_if_riding(entity: &crate::entity::Entity) {

@@ -11,6 +11,7 @@ use std::sync::{
 };
 use std::time::Duration;
 
+use arc_swap::ArcSwapOption;
 use bytes::Bytes;
 use pumpkin_data::packet::CURRENT_MC_VERSION;
 use pumpkin_protocol::{
@@ -29,7 +30,7 @@ use tokio::time::{Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
-use crate::net::{MAX_PENDING_BYTES, decrement_pending_bytes};
+use crate::net::{MAX_PENDING_BYTES, chunk_sender::PreFramedChunk, decrement_pending_bytes};
 
 /// Max wait for the disconnect flush (`kick_explicit`, writer drain on close).
 pub const DISCONNECT_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
@@ -162,6 +163,13 @@ pub(super) enum OutgoingPacket {
         transform: Option<Transform>,
         completion: Option<Completion>,
         chunk_batch: Option<ChunkBatchPacket>,
+        pre_framed: Option<Arc<ArcSwapOption<PreFramedChunk>>>,
+    },
+    /// Already wire-framed concatenated packets (bypassing framing, compression, and transforms).
+    /// Still encrypted in place by `TCPNetworkEncoder::write_frame` if encryption is enabled.
+    PreFramedBatch {
+        data: Bytes,
+        byte_len: usize,
     },
     /// End-of-tick barrier (`Connection.flushChannel`).
     Flush,
@@ -174,6 +182,8 @@ struct FramePacket {
     transform: Option<Transform>,
     completion: Option<Completion>,
     chunk_batch: Option<ChunkBatchPacket>,
+    pre_framed: Option<Arc<ArcSwapOption<PreFramedChunk>>>,
+    already_wire_framed: bool,
 }
 
 impl FramePacket {
@@ -195,6 +205,7 @@ impl OutgoingPacket {
             transform: None,
             completion: None,
             chunk_batch: None,
+            pre_framed: None,
         }
     }
 
@@ -206,6 +217,7 @@ impl OutgoingPacket {
             transform: None,
             completion: Some(Completion::Framed(completion)),
             chunk_batch: None,
+            pre_framed: None,
         }
     }
 
@@ -217,6 +229,7 @@ impl OutgoingPacket {
             transform: None,
             completion: Some(Completion::Flushed(completion)),
             chunk_batch: None,
+            pre_framed: None,
         }
     }
 
@@ -239,6 +252,19 @@ impl OutgoingPacket {
         self
     }
 
+    pub(super) fn with_pre_framed(
+        mut self,
+        pre_framed: Option<Arc<ArcSwapOption<PreFramedChunk>>>,
+    ) -> Self {
+        if let Self::Data {
+            pre_framed: slot, ..
+        } = &mut self
+        {
+            *slot = pre_framed;
+        }
+        self
+    }
+
     fn ingest(self, flush_request: &mut FlushRequest, packets: &mut VecDeque<FramePacket>) {
         match self {
             Self::Flush => *flush_request = flush_request.merge(FlushRequest::Always),
@@ -249,6 +275,7 @@ impl OutgoingPacket {
                 transform,
                 completion,
                 chunk_batch,
+                pre_framed,
             } => {
                 *flush_request = flush_request.merge(FlushRequest::IfNotSuspended);
                 packets.push_back(FramePacket {
@@ -258,6 +285,21 @@ impl OutgoingPacket {
                     transform,
                     completion,
                     chunk_batch,
+                    pre_framed,
+                    already_wire_framed: false,
+                });
+            }
+            Self::PreFramedBatch { data, byte_len } => {
+                *flush_request = flush_request.merge(FlushRequest::IfNotSuspended);
+                packets.push_back(FramePacket {
+                    data,
+                    reserved: byte_len,
+                    group: PacketGroup::Single,
+                    transform: None,
+                    completion: None,
+                    chunk_batch: None,
+                    pre_framed: None,
+                    already_wire_framed: true,
                 });
             }
         }
@@ -356,6 +398,8 @@ async fn transform_packet<W: AsyncWrite + Unpin>(
             transform: None,
             completion: None,
             chunk_batch: None,
+            pre_framed: None,
+            already_wire_framed: false,
         }));
         return Some(());
     }
@@ -368,6 +412,7 @@ async fn transform_packet<W: AsyncWrite + Unpin>(
         }
         packet.reserved += growth;
         packet.data = data;
+        packet.pre_framed = None;
         if let Some(ChunkBatchPacket::Start(batch)) = &packet.chunk_batch {
             batch.started.store(true, Ordering::Relaxed);
         }
@@ -386,6 +431,8 @@ async fn transform_packet<W: AsyncWrite + Unpin>(
             transform: None,
             completion: None,
             chunk_batch: None,
+            pre_framed: None,
+            already_wire_framed: false,
         });
     }
     Some(())
@@ -445,7 +492,31 @@ fn frame_packet_batch<W: AsyncWrite + Unpin>(
 ) -> (TCPNetworkEncoder<W>, Vec<u8>, Option<PacketEncodeError>) {
     let mut frame = Vec::new();
     let mut frame_err = None;
+    let compression = writer.compression();
     for packet in batch {
+        if packet.already_wire_framed {
+            frame.extend_from_slice(&packet.data);
+            continue;
+        }
+        if let Some(slot) = &packet.pre_framed {
+            if let Some(cached) = slot.load_full()
+                && cached.compression == compression
+            {
+                frame.extend_from_slice(&cached.frame);
+                continue;
+            }
+            let start = frame.len();
+            if let Err(err) = writer.frame_packet(&packet.data, &mut frame) {
+                frame_err = Some(err);
+                break;
+            }
+            let framed = Bytes::copy_from_slice(&frame[start..]);
+            slot.store(Some(Arc::new(PreFramedChunk {
+                compression,
+                frame: framed,
+            })));
+            continue;
+        }
         if let Err(err) = writer.frame_packet(&packet.data, &mut frame) {
             frame_err = Some(err);
             break;
@@ -467,9 +538,19 @@ async fn frame_batch_maybe_offload<W: AsyncWrite + Unpin + Send + 'static>(
     ),
     tokio::task::JoinError,
 > {
-    let needs_offload = packet_batch
-        .iter()
-        .any(|packet| writer.is_compressing_packet(&packet.data));
+    let compression = writer.compression();
+    let needs_offload = packet_batch.iter().any(|packet| {
+        if packet.already_wire_framed {
+            return false;
+        }
+        if let Some(slot) = &packet.pre_framed
+            && let Some(cached) = slot.load_full()
+            && cached.compression == compression
+        {
+            return false;
+        }
+        writer.is_compressing_packet(&packet.data)
+    });
 
     if needs_offload {
         tokio::task::spawn_blocking(move || {
@@ -622,7 +703,7 @@ fn drain_until_barrier(
     let mut disconnected = false;
     match first {
         OutgoingPacket::Flush => flush_request = FlushRequest::Always,
-        packet @ OutgoingPacket::Data { .. } => {
+        packet @ (OutgoingPacket::Data { .. } | OutgoingPacket::PreFramedBatch { .. }) => {
             packet.ingest(&mut flush_request, &mut packets);
             loop {
                 match packet_receiver.try_recv() {
@@ -1381,6 +1462,7 @@ mod tests {
             transform: Some(transform(Some(&[0]), &[&[1], &[2], &[0]])),
             completion: None,
             chunk_batch: None,
+            pre_framed: None,
         })
         .map_err(|_| "writer stopped")?;
         drop(tx);

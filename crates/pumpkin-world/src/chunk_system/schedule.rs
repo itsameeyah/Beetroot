@@ -185,7 +185,11 @@ impl GenerationSchedule {
         thread_tracker: &mut Vec<thread::JoinHandle<()>>,
     ) {
         let cpus = thread::available_parallelism().map_or(1, std::num::NonZero::get);
-        let gen_threads = (cpus / 2).clamp(2, 16);
+        let gen_threads = std::env::var("BEETROOT_GEN_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or_else(|| (cpus * 5 / 8).clamp(2, 24));
         let max_in_flight = (gen_threads * 2) as u16;
 
         let (send_chunk, recv_chunk) = crossbeam::channel::unbounded();

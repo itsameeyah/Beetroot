@@ -2485,6 +2485,7 @@ impl LivingEntity {
 
         let world = self.entity.world.load();
         let entity_bb = self.entity.bounding_box.load();
+        let has_teams = world.scoreboard_has_teams();
         let mut own_team: Option<Option<crate::world::scoreboard::Team>> = None;
 
         let pushable: Vec<Arc<dyn EntityBase>> = world
@@ -2497,6 +2498,9 @@ impl LivingEntity {
                     || !entity.is_pushable()
                 {
                     return false;
+                }
+                if !has_teams {
+                    return true;
                 }
                 let own = own_team.get_or_insert_with(|| dyn_self.get_team());
                 is_allowed_by_team_rules(own.as_ref(), entity.get_team().as_ref())

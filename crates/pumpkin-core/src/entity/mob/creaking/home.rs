@@ -287,7 +287,11 @@ mod tests {
                 .unwrap_or_else(PoisonError::into_inner)
                 .ticket
                 .get(&chunk_pos)
-                .is_some_and(|levels| levels.contains(&ChunkLoading::FULL_CHUNK_LEVEL)),
+                .is_some_and(|levels| {
+                    levels
+                        .iter()
+                        .any(|(level, _)| *level == ChunkLoading::FULL_CHUNK_LEVEL)
+                }),
             "waiting for the heart must request the full home chunk"
         );
         assert!(creaking.mob_entity.living_entity.is_alive());

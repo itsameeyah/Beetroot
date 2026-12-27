@@ -581,6 +581,10 @@ pub struct PluginManager {
     main_thread_id: ThreadId,
     /// Tells this manager's plugins from same-named ones of another manager
     id: u64,
+    /// Lock-free mirror of whether any `PacketSentEvent` handler is registered.
+    has_packet_sent_handlers: Arc<AtomicBool>,
+    /// Serializes updates to `has_packet_sent_handlers` after `handlers` RCU commits.
+    packet_sent_sync: SyncMutex<()>,
 }
 
 /// Represents a successfully loaded plugin
@@ -664,7 +668,32 @@ impl PluginManager {
             hot_reload_enabled: AtomicBool::new(false),
             main_thread_id: std::thread::current().id(),
             id: NEXT_MANAGER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            has_packet_sent_handlers: Arc::new(AtomicBool::new(false)),
+            packet_sent_sync: SyncMutex::new(()),
         }
+    }
+
+    /// Returns the shared lock-free flag indicating whether any `PacketSentEvent`
+    /// handler is currently registered.
+    #[must_use]
+    pub fn packet_sent_handlers_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.has_packet_sent_handlers)
+    }
+
+    /// Synchronizes `has_packet_sent_handlers` with the latest committed `handlers` map.
+    /// Must be called strictly after an `rcu` commit on `self.handlers`.
+    fn sync_packet_sent_handlers(&self) {
+        let _guard = self
+            .packet_sent_sync
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let has = self
+            .handlers
+            .load()
+            .get(crate::plugin::server::packet::PacketSentEvent::get_name_static())
+            .is_some_and(|handlers| !handlers.is_empty());
+        self.has_packet_sent_handlers
+            .store(has, std::sync::atomic::Ordering::Release);
     }
 
     /// Add a new plugin loader implementation
@@ -2275,6 +2304,9 @@ impl PluginManager {
             });
             Arc::new(new_handlers)
         });
+        if !removed.is_empty() {
+            self.sync_packet_sent_handlers();
+        }
         removed
     }
 
@@ -2387,11 +2419,14 @@ impl PluginManager {
         handler: &Arc<dyn DynEventHandler>,
         accept: impl Fn() -> bool,
     ) {
+        let mut registered = false;
         self.handlers.rcu(|handlers| {
             // Checked per attempt: an rcu that lost to the unload sweep sees the change on retry
             if !accept() {
+                registered = false;
                 return Arc::clone(handlers);
             }
+            registered = true;
             let mut new_handlers = (**handlers).clone();
             new_handlers
                 .entry(event_type)
@@ -2399,6 +2434,11 @@ impl PluginManager {
                 .push(handler.clone());
             Arc::new(new_handlers)
         });
+        if registered
+            && event_type == crate::plugin::server::packet::PacketSentEvent::get_name_static()
+        {
+            self.sync_packet_sent_handlers();
+        }
     }
 
     #[must_use]

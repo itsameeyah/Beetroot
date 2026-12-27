@@ -85,11 +85,11 @@ pub enum Enqueued {
     Tracked(oneshot::Receiver<bool>),
 }
 
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use pending::PendingConnection;
 
 use crate::entity::player::Player;
-use crate::net::chunk_sender::{ChunkSendOutcome, DeliveryFailure};
+use crate::net::chunk_sender::{ChunkSendOutcome, DeliveryFailure, PreFramedChunk};
 use crate::net::{
     ClientPlatform, GameProfile, PacketRateLimiter, PlayerConfig, decrement_pending_bytes,
 };
@@ -240,6 +240,10 @@ pub struct JavaClient {
     suspend_flushing: Arc<AtomicBool>,
     /// Set by the outgoing writer while it runs a `PacketSentEvent` transform.
     writer_in_transform: Arc<AtomicBool>,
+    /// Lock-free mirror of whether any `PacketSentEvent` handler is registered.
+    has_packet_sent_handlers: Arc<AtomicBool>,
+    /// Compression threshold configured on the outbound encoder, or `usize::MAX` if disabled.
+    compression_threshold: AtomicUsize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -257,6 +261,16 @@ impl JavaClient {
         config: PlayerConfig,
     ) -> Self {
         let (send, recv) = tokio::sync::mpsc::unbounded_channel();
+        let has_packet_sent_handlers = pending.server.upgrade().map_or_else(
+            || Arc::new(AtomicBool::new(false)),
+            |server| server.plugin_manager.packet_sent_handlers_flag(),
+        );
+        let compression_threshold = AtomicUsize::new(
+            pending
+                .network_writer
+                .compression()
+                .map_or(usize::MAX, |(threshold, _)| threshold),
+        );
 
         Self {
             id: pending.id,
@@ -297,7 +311,65 @@ impl JavaClient {
             above_ground_vehicle_tick_count: AtomicI32::new(0),
             suspend_flushing: Arc::new(AtomicBool::new(false)),
             writer_in_transform: Arc::new(AtomicBool::new(false)),
+            has_packet_sent_handlers,
+            compression_threshold,
         }
+    }
+
+    #[must_use]
+    pub fn has_packet_sent_handlers(&self) -> bool {
+        self.has_packet_sent_handlers.load(Ordering::Relaxed)
+    }
+
+    #[must_use]
+    pub fn compression_threshold(&self) -> Option<usize> {
+        let threshold = self.compression_threshold.load(Ordering::Relaxed);
+        (threshold != usize::MAX).then_some(threshold)
+    }
+
+    /// Appends a single uncompressed wire frame matching `TCPNetworkEncoder::frame_packet`
+    /// byte-for-byte.
+    ///
+    /// When `compression_enabled` is `true`, callers must ensure `raw_packet.len()` is
+    /// strictly less than [`Self::compression_threshold`] so `data_length` is `0`.
+    pub fn append_uncompressed_wire_frame(
+        raw_packet: &[u8],
+        compression_enabled: bool,
+        out: &mut Vec<u8>,
+    ) {
+        let packet_len = raw_packet.len() + usize::from(compression_enabled);
+        out.reserve(5 + usize::from(compression_enabled) + raw_packet.len());
+        let mut val = packet_len as u32;
+        while val > 0x7F {
+            out.push((val as u8) | 0x80);
+            val >>= 7;
+        }
+        out.push(val as u8);
+        if compression_enabled {
+            out.push(0x00);
+        }
+        out.extend_from_slice(raw_packet);
+    }
+
+    /// Fast-path enqueue for already wire-framed concatenated packets.
+    ///
+    /// Callers must only use this when [`Self::has_packet_sent_handlers`] is `false`
+    /// and every constituent packet is strictly smaller than [`Self::compression_threshold`]
+    /// when compression is enabled.
+    pub fn try_enqueue_pre_framed_batch(&self, framed_batch: Bytes) -> bool {
+        if self.close_token.is_cancelled() || framed_batch.is_empty() {
+            return false;
+        }
+        let Some(byte_len) = self.reserve_bytes(framed_batch.len()) else {
+            return false;
+        };
+        self.queue_outgoing(
+            OutgoingPacket::PreFramedBatch {
+                data: framed_batch,
+                byte_len,
+            },
+            byte_len,
+        )
     }
 
     /// Vanilla `ServerCommonPacketListenerImpl.suspendFlushing`.
@@ -670,6 +742,9 @@ impl JavaClient {
     /// plugins (anti-cheats, protocol libraries) see every outbound packet. `observe` is
     /// `false` for packets a plugin injected itself, to avoid echoing them back.
     fn outgoing_event(&self, observe: bool) -> Option<OutgoingEvent> {
+        if !self.has_packet_sent_handlers.load(Ordering::Relaxed) {
+            return None;
+        }
         let current_version = self.version.load() == CURRENT_MC_VERSION;
         if current_version
             && (!observe || !matches!(self.connection_state.load(), ConnectionState::Play))
@@ -802,6 +877,7 @@ impl JavaClient {
                 transform: Some(transform),
                 completion: None,
                 chunk_batch: None,
+                pre_framed: None,
             },
             reserved,
         );
@@ -855,7 +931,11 @@ impl JavaClient {
         let Ok(end) = self.serialize_packet(&CChunkBatchEnd::new(queued)) else {
             return Enqueued::Dropped;
         };
-        self.try_enqueue_tracked(end, Some(ChunkBatchPacket::End(batch.clone(), queued)))
+        self.try_enqueue_tracked(
+            end,
+            Some(ChunkBatchPacket::End(batch.clone(), queued)),
+            None,
+        )
     }
 
     /// Tracks packets that can still be dropped by the writer. The result resolves to
@@ -868,23 +948,50 @@ impl JavaClient {
         self.try_enqueue_tracked(
             packet_data,
             batch.map(|batch| ChunkBatchPacket::Chunk(batch.clone())),
+            None,
         )
     }
 
-    fn try_enqueue_tracked(&self, data: Bytes, batch: Option<ChunkBatchPacket>) -> Enqueued {
+    /// Like [`Self::try_enqueue_packet_data_tracked`], attaching a shared pre-framed
+    /// cache slot so identical chunk packets are compressed only once across clients.
+    pub(super) fn try_enqueue_chunk_packet_tracked(
+        &self,
+        packet_data: Bytes,
+        pre_framed: Arc<ArcSwapOption<PreFramedChunk>>,
+        batch: Option<&Arc<ChunkBatch>>,
+    ) -> Enqueued {
+        self.try_enqueue_tracked(
+            packet_data,
+            batch.map(|batch| ChunkBatchPacket::Chunk(batch.clone())),
+            Some(pre_framed),
+        )
+    }
+
+    fn try_enqueue_tracked(
+        &self,
+        data: Bytes,
+        batch: Option<ChunkBatchPacket>,
+        pre_framed: Option<Arc<ArcSwapOption<PreFramedChunk>>>,
+    ) -> Enqueued {
         let Some((packet_data, packet_len, transform)) = self.reserve_pending_bytes(data, true)
         else {
             return Enqueued::Dropped;
         };
         let (mut packet, outcome) =
             if transform.is_none() && batch.as_ref().is_none_or(ChunkBatchPacket::has_started) {
-                (OutgoingPacket::normal(packet_data), Enqueued::Queued)
+                (
+                    OutgoingPacket::normal(packet_data).with_pre_framed(pre_framed),
+                    Enqueued::Queued,
+                )
             } else {
                 let (tx, rx) = oneshot::channel();
-                (
-                    OutgoingPacket::high_priority(packet_data, tx).with_transform(transform),
-                    Enqueued::Tracked(rx),
-                )
+                let is_untransformed = transform.is_none();
+                let mut pkt =
+                    OutgoingPacket::high_priority(packet_data, tx).with_transform(transform);
+                if is_untransformed {
+                    pkt = pkt.with_pre_framed(pre_framed);
+                }
+                (pkt, Enqueued::Tracked(rx))
             };
         if let Some(batch) = batch {
             packet = packet.with_chunk_batch(batch);

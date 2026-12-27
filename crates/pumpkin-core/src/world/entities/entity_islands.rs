@@ -11,7 +11,7 @@ use pumpkin_util::math::{
     boundingbox::BoundingBox, get_section_cord, position::BlockPos, vector2::Vector2,
     vector3::Vector3,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxBuildHasher, FxHashMap};
 
 use pumpkin_config::world::EntityIslandsConfig;
 use pumpkin_world::chunk::CHUNK_WIDTH;
@@ -94,6 +94,7 @@ impl PlanningBudget {
 }
 
 const MIN_PARALLEL_ENTITIES: usize = 16;
+const PLAYER_GRID_THRESHOLD: usize = 8;
 const SERIAL_PROBE_INTERVAL: u8 = 20;
 const PARALLEL_SHARE_DIVISOR: usize = 4;
 
@@ -781,7 +782,8 @@ pub(crate) fn partition_with_passive_writes(
     budget.spend(players.len())?;
 
     let mut sets = DisjointSets::new(nodes.len() + idle_entities.len() + players.len());
-    let mut slots: FxHashMap<i32, usize> = FxHashMap::default();
+    let mut slots: FxHashMap<i32, usize> =
+        FxHashMap::with_capacity_and_hasher(sets.len(), FxBuildHasher);
     let bodies = nodes
         .iter()
         .map(|(id, reach)| (*id, reach.body))
@@ -792,17 +794,32 @@ pub(crate) fn partition_with_passive_writes(
         entity_grid.insert(slot, body, &mut budget)?;
     }
     let first_player = nodes.len() + idle_entities.len();
-    for (offset, (id, _)) in players.iter().enumerate() {
+    let mut player_grid = (players.len() > PLAYER_GRID_THRESHOLD).then(Grid::default);
+    for (offset, (id, body)) in players.iter().enumerate() {
         slots.insert(*id, first_player + offset);
+        if let Some(grid) = player_grid.as_mut() {
+            grid.insert(offset, *body, &mut budget)?;
+        }
     }
 
     let mut query = Query::new(sets.len());
+    let mut player_query = Query::new(if player_grid.is_some() {
+        players.len()
+    } else {
+        0
+    });
     for (slot, (_, reach)) in nodes.iter().enumerate() {
         entity_grid.union_overlapping(&mut sets, &mut query, slot, &reach.entities, &mut budget)?;
-        budget.spend(players.len())?;
-        for (offset, (_, body)) in players.iter().enumerate() {
-            if overlaps(&reach.players, body) {
+        if let Some(grid) = player_grid.as_ref() {
+            grid.for_each_overlapping(&mut player_query, &reach.players, &mut budget, |offset| {
                 sets.union(slot, first_player + offset);
+            })?;
+        } else if !players.is_empty() {
+            budget.spend(players.len())?;
+            for (offset, (_, body)) in players.iter().enumerate() {
+                if overlaps(&reach.players, body) {
+                    sets.union(slot, first_player + offset);
+                }
             }
         }
         budget.spend(reach.links.len())?;

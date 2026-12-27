@@ -1,14 +1,17 @@
+use arc_swap::ArcSwapOption;
 use bytes::Bytes;
 use dashmap::DashMap;
 use rayon::prelude::*;
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use std::collections::VecDeque;
 use std::num::NonZero;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use tracing::warn;
 
 use crate::net::java::chunk_data::CChunkData;
 use pumpkin_protocol::java::client::play::CUnloadChunk;
+use pumpkin_protocol::{CompressionLevel, CompressionThreshold};
 use pumpkin_util::math::vector2::Vector2;
 use pumpkin_util::version::JavaMinecraftVersion;
 use pumpkin_world::biome::cached_chunk_resolver::CachedChunkBiomeResolver;
@@ -27,6 +30,11 @@ const MAX_CONCURRENT_BATCHES: u16 = 10;
 const MAX_ENCODE_ATTEMPTS: u8 = 3;
 /// Ticks a chunk cancelled by `ChunkSend` waits before it is offered again.
 const CANCELLED_RETRY_TICKS: u64 = 20;
+/// Only sweep dead (`strong_count == 0`) entries from the shared encoded chunk cache
+/// once it exceeds this size.
+const ENCODED_CHUNK_CACHE_EVICT_THRESHOLD: usize = 16_384;
+/// Number of new cache inserts between eviction sweeps once over threshold.
+const ENCODED_CHUNK_CACHE_EVICT_STRIDE: usize = 1_024;
 
 pub struct PreparedChunk {
     pub position: Vector2<i32>,
@@ -122,21 +130,55 @@ pub struct PreparedBatch {
     pub target_version: JavaMinecraftVersion,
 }
 
+/// Wire-framed (and compressed, when enabled) bytes for a single chunk packet,
+/// keyed by the encoder's `Option<(CompressionThreshold, CompressionLevel)>`.
+pub struct PreFramedChunk {
+    pub compression: Option<(CompressionThreshold, CompressionLevel)>,
+    pub frame: Bytes,
+}
+
 #[derive(Clone)]
 pub struct EncodedChunk {
     pub position: Vector2<i32>,
     pub payload: Bytes,
     pub chunk_ref: Weak<ChunkData>,
+    pub content_revision: u64,
+    pub block_entity_revision: u64,
+    pub light_populated: bool,
+    /// Cached wire-framed chunk packet shared across clients with matching compression settings.
+    pub pre_framed: Arc<ArcSwapOption<PreFramedChunk>>,
 }
 
 impl EncodedChunk {
+    #[must_use]
+    pub fn new(position: Vector2<i32>, payload: Bytes, chunk: &Arc<ChunkData>) -> Self {
+        Self {
+            position,
+            payload,
+            chunk_ref: Arc::downgrade(chunk),
+            content_revision: chunk.content_revision.load(Ordering::Acquire),
+            block_entity_revision: chunk
+                .block_entity_snapshot_revision
+                .load(Ordering::Acquire),
+            light_populated: chunk.light_populated.load(Ordering::Acquire),
+            pre_framed: Arc::new(ArcSwapOption::empty()),
+        }
+    }
+
     #[must_use]
     pub fn is_fresh_for(&self, candidate: &PreparedChunk) -> bool {
         let Some(held) = self.chunk_ref.upgrade() else {
             return false;
         };
 
-        self.position == candidate.position && Arc::ptr_eq(&held, &candidate.chunk)
+        self.position == candidate.position
+            && Arc::ptr_eq(&held, &candidate.chunk)
+            && held.content_revision.load(Ordering::Acquire) == self.content_revision
+            && held
+                .block_entity_snapshot_revision
+                .load(Ordering::Acquire)
+                == self.block_entity_revision
+            && held.light_populated.load(Ordering::Acquire) == self.light_populated
     }
 }
 
@@ -535,11 +577,7 @@ impl ChunkSender {
                 let packet = CChunkData::new(chunk, &biomes, batch.has_skylight);
                 JavaClient::write_packet(&packet, &mut chunk_buf).ok()?;
 
-                Some(EncodedChunk {
-                    position: pos,
-                    payload: Bytes::from(chunk_buf),
-                    chunk_ref: Arc::downgrade(chunk),
-                })
+                Some(EncodedChunk::new(pos, Bytes::from(chunk_buf), chunk))
             })
             .collect();
 
@@ -557,6 +595,7 @@ impl ChunkSender {
         batch: &PreparedBatch,
         cache: &dashmap::DashMap<Vector2<i32>, EncodedChunk>,
     ) -> Vec<EncodedChunk> {
+        static CACHE_INSERTS_SINCE_SWEEP: AtomicUsize = AtomicUsize::new(0);
         batch
             .chunks
             .par_iter()
@@ -579,12 +618,15 @@ impl ChunkSender {
                 let packet = CChunkData::new(chunk, &biomes, batch.has_skylight);
                 JavaClient::write_packet(&packet, &mut chunk_buf).ok()?;
 
-                let encoded = EncodedChunk {
-                    position: pos,
-                    payload: Bytes::from(chunk_buf),
-                    chunk_ref: Arc::downgrade(chunk),
-                };
+                let encoded = EncodedChunk::new(pos, Bytes::from(chunk_buf), chunk);
                 cache.insert(pos, encoded.clone());
+                if cache.len() > ENCODED_CHUNK_CACHE_EVICT_THRESHOLD
+                    && CACHE_INSERTS_SINCE_SWEEP
+                        .fetch_add(1, Ordering::Relaxed)
+                        .is_multiple_of(ENCODED_CHUNK_CACHE_EVICT_STRIDE)
+                {
+                    cache.retain(|_, entry| entry.chunk_ref.strong_count() > 0);
+                }
                 Some(encoded)
             })
             .collect()
@@ -641,8 +683,11 @@ impl ChunkSender {
             }
 
             let enqueued = match client {
-                ClientPlatform::Java(java_client) => java_client
-                    .try_enqueue_packet_data_tracked(chunk.payload.clone(), batch_start.as_ref()),
+                ClientPlatform::Java(java_client) => java_client.try_enqueue_chunk_packet_tracked(
+                    chunk.payload.clone(),
+                    chunk.pre_framed.clone(),
+                    batch_start.as_ref(),
+                ),
                 ClientPlatform::Bedrock(_) => {
                     client.try_enqueue_packet(chunk.payload.clone());
                     Enqueued::Queued

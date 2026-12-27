@@ -372,6 +372,8 @@ pub struct World {
     /// The server's scoreboard. Every world shares it, as vanilla's `ServerLevel.getScoreboard`
     /// returns the server's.
     pub scoreboard: Arc<std::sync::Mutex<Scoreboard>>,
+    /// Lock-free mirror of whether the shared `scoreboard` currently has any teams.
+    scoreboard_has_teams: Arc<std::sync::atomic::AtomicBool>,
     /// The world's worldborder, defining the playable area and controlling its expansion or contraction.
     pub worldborder: std::sync::Mutex<Worldborder>,
     /// The world's time, including counting ticks for weather, time cycles, and statistics.
@@ -575,6 +577,11 @@ impl World {
         chunk_loading.send_change();
         drop(chunk_loading);
 
+        let scoreboard_has_teams = scoreboard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .teams_signal();
+
         Self {
             uuid: Uuid::new_v4(),
             level,
@@ -586,6 +593,7 @@ impl World {
             entity_index: Arc::default(),
             island_schedule: std::sync::Mutex::default(),
             random: std::sync::Mutex::new(LegacyRand::from_seed(get_seed())),
+            scoreboard_has_teams,
             scoreboard,
             worldborder: std::sync::Mutex::new(Worldborder::new(
                 0.0,
@@ -1733,7 +1741,8 @@ impl World {
         players.par_iter().for_each(|player| {
             player.tick(server);
         });
-        self.encoded_chunk_cache.clear();
+        let player_tick_elapsed = t_players.elapsed();
+        let t_push = std::time::Instant::now();
         // Vanilla `ServerPlayer.pushEntities`: one player after another, not while frozen
         if server.tick_rate_manager.runs_normally() {
             for player in players
@@ -1743,6 +1752,8 @@ impl World {
                 player.push_entities();
             }
         }
+        let push_elapsed = t_push.elapsed();
+        let t_touch = std::time::Instant::now();
         // One player after another, before entities move, like vanilla `doTick` after the
         // level tick
         for player in players
@@ -1751,6 +1762,7 @@ impl World {
         {
             touch_entities(self, player);
         }
+        let touch_elapsed = t_touch.elapsed();
         let player_elapsed = t_players.elapsed();
 
         self.drain_pending_portal_teleports();
@@ -1903,10 +1915,18 @@ impl World {
         let entity_elapsed = t_entities.elapsed();
 
         // Like vanilla `sendChanges`: before the next tick's packets
+        let t_vel = std::time::Instant::now();
+        let mut pending_velocities = FxHashMap::default();
         for player in players.iter() {
-            player.send_velocity_changes();
+            if let Some(pending) = player.send_velocity_changes_for_tick() {
+                pending_velocities.insert(pending.entity_id, (pending.java_packet, pending.velocity));
+            }
         }
-        self.entity_tracker.update_all(self);
+        let vel_elapsed = t_vel.elapsed();
+        let t_tracker = std::time::Instant::now();
+        self.entity_tracker
+            .update_all_with_player_velocities(self, &pending_velocities);
+        let tracker_elapsed = t_tracker.elapsed();
 
         let ticking_block_entities = self.block_entities_to_tick(&active_chunks);
         let block_entity_count = ticking_block_entities.len();
@@ -1960,6 +1980,33 @@ impl World {
         }
 
         let total_elapsed = start.elapsed();
+        {
+            static PROF_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            static TICK_COUNTER: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            if *PROF_ENABLED.get_or_init(|| std::env::var_os("BEETROOT_PROF").is_some())
+                && player_count > 0
+                && TICK_COUNTER
+                    .fetch_add(1, Ordering::Relaxed)
+                    .is_multiple_of(5)
+            {
+                info!(
+                    "[PROF] tick={:.1}ms p={} e={} | pkt={:.1}ms chk={:.1}ms ptick={:.1}ms push={:.1}ms touch={:.1}ms ent={:.1}ms vel={:.1}ms trk={:.1}ms be={:.1}ms",
+                    total_elapsed.as_secs_f64() * 1000.0,
+                    player_count,
+                    entity_count,
+                    packet_elapsed.as_secs_f64() * 1000.0,
+                    chunk_elapsed.as_secs_f64() * 1000.0,
+                    player_tick_elapsed.as_secs_f64() * 1000.0,
+                    push_elapsed.as_secs_f64() * 1000.0,
+                    touch_elapsed.as_secs_f64() * 1000.0,
+                    entity_elapsed.as_secs_f64() * 1000.0,
+                    vel_elapsed.as_secs_f64() * 1000.0,
+                    tracker_elapsed.as_secs_f64() * 1000.0,
+                    block_entity_elapsed.as_secs_f64() * 1000.0,
+                );
+            }
+        }
         if total_elapsed.as_millis() > 50 {
             debug!(
                 "Slow Tick [{}ms]: Packets: {:?} | Chunks: {:?} | Players({}): {:?} | Entities({}): {:?} | Block Entities({}): {:?}",
@@ -2240,7 +2287,7 @@ impl World {
     }
 
     pub fn tick_environment(self: &Arc<Self>) {
-        let time_of_day = {
+        let (time_of_day, prune_encoded_chunks) = {
             let mut level_time = self
                 .level_time
                 .lock()
@@ -2251,8 +2298,9 @@ impl World {
             // this increment.
             level_time.tick(advance_time);
 
+            let prune_encoded_chunks = level_time.world_age % 100 == 0;
             // Auto-save logic
-            if level_time.world_age % 100 == 0 {
+            if prune_encoded_chunks {
                 self.level.should_unload.store(true, Relaxed);
                 let mut cleaned_chunks = self.entity_chunks_to_clean();
                 if !cleaned_chunks.is_empty() {
@@ -2292,8 +2340,12 @@ impl World {
                     }
                 }
             }
-            level_time.time_of_day
+            (level_time.time_of_day, prune_encoded_chunks)
         };
+        if prune_encoded_chunks && !self.encoded_chunk_cache.is_empty() {
+            self.encoded_chunk_cache
+                .retain(|_, entry| entry.chunk_ref.strong_count() > 0);
+        }
 
         let should_reset_weather = {
             let mut weather = self
@@ -3901,7 +3953,13 @@ impl World {
         target_world.refresh_java_player_for_bedrock(player).await;
     }
 
-    // NOTE: This function doesn't actually await on anything, it just spawns two tokio tasks
+    /// Lock-free check for whether the shared scoreboard currently contains any teams.
+    #[inline]
+    #[must_use]
+    pub fn scoreboard_has_teams(&self) -> bool {
+        self.scoreboard_has_teams.load(Ordering::Acquire)
+    }
+
     /// IMPORTANT: Chunks have to be non-empty
     fn spawn_world_entity_chunks(self: &Arc<Self>, player: Arc<Player>, chunks: Vec<Vector2<i32>>) {
         #[cfg(debug_assertions)]
@@ -3911,16 +3969,59 @@ impl World {
         // already ordered from closest to farthest from center by the precompiled
         // cylindrical chunk view LUT. No re-sorting needed.
 
-        let mut entity_receiver = self.level.receive_entity_chunks(chunks);
+        let mut missing = Vec::new();
+        let mut already_live = Vec::new();
+        for pos in chunks {
+            let Some(chunk) = self.level.get_entity_chunk_sync(&pos) else {
+                missing.push(pos);
+                continue;
+            };
+            if !self.level.is_chunk_watched(&pos) {
+                // No longer watched: don't make its entities live. Leave the
+                // serialized data untouched so the normal unload path persists
+                // it as-is (nothing went live, so there is nothing to save).
+                trace!(
+                    "Received entity chunk {:?}, but it is no longer watched; leaving it for the unload path",
+                    &pos
+                );
+                continue;
+            }
+            if let Some(entities) = self.activate_entity_chunk(&chunk) {
+                for entity in entities {
+                    player.try_restore_vehicle(&entity);
+                }
+            } else {
+                already_live.push(pos);
+            }
+        }
+
+        if !already_live.is_empty() {
+            // Already live for other watchers: batch into a single tracker pass so
+            // spawn packets and vehicle restore do not wait on a tracker tick.
+            self.entity_tracker
+                .update_player_chunks(&player, self, &already_live);
+        }
+
+        if missing.is_empty() {
+            #[cfg(debug_assertions)]
+            debug!(
+                "Entity chunks handled inline in {}ms",
+                inst.elapsed().as_millis()
+            );
+            return;
+        }
+
+        let mut entity_receiver = self.level.receive_entity_chunks(missing);
         let level = self.level.clone();
         let world = self.clone();
 
         player.clone().spawn_task(async move {
-            'main: loop {
+            let mut already_live = Vec::new();
+            loop {
                 let recv_result = tokio::select! {
                     () = player.client.await_close_interrupt() => {
                         debug!("Canceling player packet processing");
-                        None
+                        return;
                     },
                     recv_result = entity_receiver.recv() => {
                         recv_result
@@ -3945,7 +4046,7 @@ impl World {
                         "Received entity chunk {:?}, but it is no longer watched; leaving it for the unload path",
                         &position
                     );
-                    continue 'main;
+                    continue;
                 }
 
                 if let Some(entities) = world.activate_entity_chunk(&chunk) {
@@ -3953,12 +4054,14 @@ impl World {
                         player.try_restore_vehicle(&entity);
                     }
                 } else {
-                    // Already live for other watchers: pair this player now so
-                    // spawn packets and vehicle restore do not wait on a tracker tick.
-                    world
-                        .entity_tracker
-                        .update_player_chunks(&player, &world, &[position]);
+                    already_live.push(position);
                 }
+            }
+
+            if !already_live.is_empty() {
+                world
+                    .entity_tracker
+                    .update_player_chunks(&player, &world, &already_live);
             }
 
             #[cfg(debug_assertions)]
@@ -4059,6 +4162,9 @@ impl World {
         self: &Arc<Self>,
         chunk: &pumpkin_world::level::SyncEntityChunk,
     ) -> Option<Vec<Arc<dyn EntityBase>>> {
+        if chunk.live.load(Ordering::Acquire) {
+            return None;
+        }
         let mut data = chunk
             .data
             .lock()

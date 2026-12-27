@@ -7,10 +7,21 @@
 
 use std::sync::atomic::Ordering;
 
+use bytes::Bytes;
+use pumpkin_protocol::java::client::play::CEntityVelocity;
 use pumpkin_util::math::vector3::Vector3;
 
 use super::Player;
 use crate::entity::EntityBase;
+use crate::net::java::JavaClient;
+
+/// Deferred normal watcher velocity update for a player, gathered into
+/// `EntityTracker`'s viewer-centric batched movement/velocity pass.
+pub struct PendingPlayerVelocity {
+    pub entity_id: i32,
+    pub java_packet: Bytes,
+    pub velocity: Vector3<f64>,
+}
 
 /// Most ticks a Bedrock motion and the answering `PlayerAuthInput` take together.
 const MAX_ROUND_TRIP_TICKS: u32 = 9;
@@ -100,6 +111,55 @@ impl Player {
             // Vanilla `needsSync`: watchers only, Java clients predict their own pushes
             entity.send_velocity_to_watchers();
         }
+        self.flush_bedrock_push_residual();
+    }
+
+    /// Like [`Self::send_velocity_changes`], but returns normal watcher velocity updates
+    /// so `EntityTracker` can batch them with player movement packets per viewer.
+    ///
+    /// Hurt/knockback (`sync_velocity`) updates and Bedrock self-push motions are still
+    /// dispatched immediately.
+    pub fn send_velocity_changes_for_tick(&self) -> Option<PendingPlayerVelocity> {
+        let entity = self.get_entity();
+        if entity.sync_velocity.swap(false, Ordering::SeqCst) {
+            // The server velocity already holds the pushes
+            entity.push_impulse.store(Vector3::default());
+            entity.velocity_dirty.store(false, Ordering::SeqCst);
+            self.send_hurt_velocity();
+            return None;
+        }
+        let mut pending = None;
+        if entity.velocity_dirty.swap(false, Ordering::SeqCst)
+            && entity.velocity_changed_since_sent()
+        {
+            // Vanilla `needsSync`: watchers only, Java clients predict their own pushes
+            let velocity = entity.velocity.load();
+            entity.last_sent_velocity.store(velocity);
+            let packet = CEntityVelocity::new(entity.entity_id.into(), velocity);
+            match JavaClient::encode_packet(&packet) {
+                Ok(java_packet) => {
+                    pending = Some(PendingPlayerVelocity {
+                        entity_id: entity.entity_id,
+                        java_packet,
+                        velocity,
+                    });
+                }
+                Err(pumpkin_protocol::ser::WritingError::UnsupportedVersion(_)) => {}
+                Err(err) => {
+                    tracing::error!(
+                        "Failed to serialize player velocity packet for entity {}: {}",
+                        entity.entity_id,
+                        err
+                    );
+                }
+            }
+        }
+        self.flush_bedrock_push_residual();
+        pending
+    }
+
+    fn flush_bedrock_push_residual(&self) {
+        let entity = self.get_entity();
         let Some(client) = self.client.bedrock() else {
             entity.push_impulse.store(Vector3::default());
             return;
