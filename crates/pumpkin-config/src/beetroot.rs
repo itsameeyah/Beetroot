@@ -68,6 +68,9 @@ pub struct BeetrootNetworkingConfig {
     /// Global chunk send bandwidth cap in MB/s across all players. `0` disables
     /// the cap.
     pub max_chunk_send_mb_per_sec: usize,
+    /// Maximum number of outbound sound packets sent to a single viewer per
+    /// world tick. `0` disables the limit.
+    pub max_sounds_per_player_per_tick: u16,
     /// Whether tiny entity push velocity deltas should be suppressed.
     pub suppress_micro_push_velocity: bool,
 }
@@ -78,6 +81,7 @@ impl Default for BeetrootNetworkingConfig {
             max_pending_movement_kb: 512,
             max_pending_chunk_kb: 1024,
             max_chunk_send_mb_per_sec: 25,
+            max_sounds_per_player_per_tick: 4,
             suppress_micro_push_velocity: true,
         }
     }
@@ -90,12 +94,16 @@ pub struct EntityTickConfig {
     /// parallel tick regions using a fast O(N) spatial union-find instead of
     /// Pumpkin's heavier per-entity contact-scan island planner.
     pub fast_parallel_regions: bool,
+    /// Maximum number of entity collision pushes applied per living entity per
+    /// tick (matching Paper's `max-entity-collisions`). `0` disables the cap.
+    pub max_entity_collisions: usize,
 }
 
 impl Default for EntityTickConfig {
     fn default() -> Self {
         Self {
             fast_parallel_regions: true,
+            max_entity_collisions: 8,
         }
     }
 }
@@ -493,6 +501,14 @@ impl BeetrootConfig {
             "  max-chunk-send-mb-per-sec: {}",
             self.networking.max_chunk_send_mb_per_sec
         );
+        out.push_str(
+            "  # Maximum outbound sound packets sent to a single player per tick (0 disables cap).\n",
+        );
+        let _ = writeln!(
+            out,
+            "  max-sounds-per-player-per-tick: {}",
+            self.networking.max_sounds_per_player_per_tick
+        );
         out.push_str("  # Skip sending tiny entity-push velocity deltas.\n");
         let _ = writeln!(
             out,
@@ -568,8 +584,15 @@ impl BeetrootConfig {
         out.push_str("  # tick regions using a fast O(N) spatial union-find.\n");
         let _ = writeln!(
             out,
-            "  fast-parallel-regions: {}\n",
+            "  fast-parallel-regions: {}",
             self.entity_tick.fast_parallel_regions
+        );
+        out.push_str("  # Maximum entity collision pushes applied per living entity per tick\n");
+        out.push_str("  # (0 disables cap).\n");
+        let _ = writeln!(
+            out,
+            "  max-entity-collisions: {}\n",
+            self.entity_tick.max_entity_collisions
         );
 
         out.push_str("spawning:\n");
@@ -814,6 +837,10 @@ fn apply_networking(
             cfg.max_chunk_send_mb_per_sec =
                 parse_int(value, "networking.max-chunk-send-mb-per-sec", line_no)?;
         }
+        "max-sounds-per-player-per-tick" => {
+            cfg.max_sounds_per_player_per_tick =
+                parse_int(value, "networking.max-sounds-per-player-per-tick", line_no)?;
+        }
         "suppress-micro-push-velocity" => {
             cfg.suppress_micro_push_velocity =
                 parse_bool(value, "networking.suppress-micro-push-velocity", line_no)?;
@@ -888,8 +915,14 @@ fn apply_entity_tick(
     line_no: usize,
 ) -> Result<(), String> {
     let full_key = format!("entity-tick.{key}");
-    if key == "fast-parallel-regions" {
-        cfg.fast_parallel_regions = parse_bool(value, &full_key, line_no)?;
+    match key {
+        "fast-parallel-regions" => {
+            cfg.fast_parallel_regions = parse_bool(value, &full_key, line_no)?;
+        }
+        "max-entity-collisions" => {
+            cfg.max_entity_collisions = parse_int(value, &full_key, line_no)?;
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -991,6 +1024,7 @@ networking:
   max-pending-movement-kb: "2048" # inline comment
   max_pending_chunk_kb: 4096
   max-chunk-send-mb-per-sec: 50
+  max-sounds-per-player-per-tick: 12
   extra-flag: true
 
 entity-lod:
@@ -1020,6 +1054,7 @@ dynamic-activation:
 
 entity-tick:
   fast_parallel_regions: false
+  max_entity_collisions: 4
 
 spawning:
   per-player-mob-spawns: false
@@ -1036,6 +1071,7 @@ spawning:
         assert_eq!(cfg.networking.max_pending_movement_kb, 2048);
         assert_eq!(cfg.networking.max_pending_chunk_kb, 4096);
         assert_eq!(cfg.networking.max_chunk_send_mb_per_sec, 50);
+        assert_eq!(cfg.networking.max_sounds_per_player_per_tick, 12);
         assert_eq!(
             cfg.networking.suppress_micro_push_velocity,
             default.networking.suppress_micro_push_velocity
@@ -1068,9 +1104,12 @@ spawning:
         assert_eq!(cfg.dynamic_activation.activation_dist_mod, 8);
         assert!(default.entity_tick.fast_parallel_regions);
         assert!(!cfg.entity_tick.fast_parallel_regions);
+        assert_eq!(default.entity_tick.max_entity_collisions, 8);
+        assert_eq!(cfg.entity_tick.max_entity_collisions, 4);
         assert_eq!(default.networking.max_pending_movement_kb, 512);
         assert_eq!(default.networking.max_pending_chunk_kb, 1024);
         assert_eq!(default.networking.max_chunk_send_mb_per_sec, 25);
+        assert_eq!(default.networking.max_sounds_per_player_per_tick, 4);
         assert_eq!(default.entity_lod.crowd.full_max_players, 24);
         assert_eq!(default.entity_lod.crowd.half_max_players, 64);
         assert_eq!(default.entity_lod.crowd.crowd_interval_ticks, 16);
@@ -1165,6 +1204,7 @@ spawning:
                 max_pending_movement_kb: 256,
                 max_pending_chunk_kb: 1536,
                 max_chunk_send_mb_per_sec: 20,
+                max_sounds_per_player_per_tick: 6,
                 ..super::BeetrootNetworkingConfig::default()
             },
             entity_lod: super::BeetrootEntityLodConfig {
@@ -1189,6 +1229,7 @@ spawning:
             },
             entity_tick: super::EntityTickConfig {
                 fast_parallel_regions: false,
+                max_entity_collisions: 16,
             },
             spawning: super::BeetrootSpawningConfig {
                 ticks_per_monster_spawns: 5,

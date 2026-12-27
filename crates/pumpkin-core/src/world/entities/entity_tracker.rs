@@ -244,13 +244,17 @@ fn encode_tier_delta_batch(
     head: u8,
     on_ground: bool,
     include_head_rot: bool,
+    meta_bytes: Option<&Bytes>,
 ) -> Option<EncodedJavaBatch> {
     let choice = compute_tier_delta(*anchor, q_now, yaw, pitch, head, include_head_rot);
     let now_anchor = TierAnchor::from_quantized(q_now, yaw, pitch, head);
     let id = VarInt(entity_id);
-    let mut raw = Vec::with_capacity(2);
+    let mut raw = Vec::with_capacity(3);
+    if let Some(meta) = meta_bytes {
+        raw.push(meta.clone());
+    }
     match choice {
-        TierDeltaChoice::None => return None,
+        TierDeltaChoice::None => {}
         TierDeltaChoice::Delta {
             delta,
             body_rot_changed,
@@ -298,18 +302,20 @@ fn encode_tier_delta_batch(
 struct PlayerTickUpdate {
     tracked: Arc<TrackedEntity>,
     pos: Vector3<f64>,
-    has_urgent: bool,
+    force_pos_sync: bool,
     half_tier_due: bool,
     quarter_tier_due: bool,
     crowd_tier_due: bool,
     full: EncodedJavaBatch,
+    /// Metadata-only batch (`CSetEntityMetadata`) for off-tick non-crowd LOD viewers.
+    meta_only: Option<EncodedJavaBatch>,
     /// Drift-free delta (or fallback sync) batch for half-rate LOD viewers.
     half: Option<EncodedJavaBatch>,
     /// Drift-free delta (or fallback sync) batch for quarter-rate LOD viewers.
     quarter: Option<EncodedJavaBatch>,
     /// Drift-free delta (or fallback sync) batch for crowd-throttled LOD viewers.
     crowd: Option<EncodedJavaBatch>,
-    /// Drift-free absolute position + head rotation sync batch for urgent/periodic resyncs.
+    /// Drift-free absolute position + head rotation sync batch for teleports/periodic resyncs.
     sync: Option<EncodedJavaBatch>,
 }
 
@@ -788,7 +794,7 @@ impl TrackedEntity {
         let last_flush = self.last_player_move_flush_tick.load(Relaxed);
         let move_interval_due =
             last_flush == i64::MIN || world_age.saturating_sub(last_flush) >= flush_interval;
-        let urgent_move = move_interval_due || extra_vel.is_some() || meta_dirty;
+        let urgent_move = move_interval_due;
         let pending_move = {
             let mut slot = self
                 .pending_player_move
@@ -990,23 +996,22 @@ impl TrackedEntity {
         }
         let periodic_resync = lod_tier_due(world_age, self.entity_id, base_interval, 400);
         let force_resync = periodic_resync && emitted_move;
-        let has_urgent =
-            meta_bytes.is_some() || vel_bytes_saved.is_some() || sent_absolute || force_resync;
-        let half_tier_due = has_urgent
+        let force_pos_sync = sent_absolute || force_resync;
+        let half_tier_due = force_pos_sync
             || lod_tier_due(
                 world_age,
                 self.entity_id,
                 base_interval,
                 player_lod.half_interval_ticks,
             );
-        let quarter_tier_due = has_urgent
+        let quarter_tier_due = force_pos_sync
             || lod_tier_due(
                 world_age,
                 self.entity_id,
                 base_interval,
                 player_lod.quarter_interval_ticks,
             );
-        let crowd_tier_due = has_urgent
+        let crowd_tier_due = force_pos_sync
             || (crowd_lod.enabled
                 && lod_tier_due(
                     world_age,
@@ -1015,6 +1020,13 @@ impl TrackedEntity {
                     crowd_lod.crowd_interval_ticks,
                 ));
         let full = EncodedJavaBatch::from_raw(raw_packets);
+        let meta_only = if player_lod.enabled {
+            meta_bytes
+                .as_ref()
+                .map(|meta| EncodedJavaBatch::from_raw(vec![meta.clone()]))
+        } else {
+            None
+        };
         let mut half = None;
         let mut quarter = None;
         let mut crowd = None;
@@ -1033,7 +1045,7 @@ impl TrackedEntity {
                 .player_tier_anchors
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if sent_absolute || has_urgent {
+            if force_pos_sync {
                 if !sent_absolute {
                     let mut sync_raw = Vec::with_capacity(4);
                     if let Some(meta) = meta_bytes {
@@ -1076,6 +1088,7 @@ impl TrackedEntity {
                         head,
                         on_ground,
                         true,
+                        meta_bytes.as_ref(),
                     );
                 }
                 if quarter_tier_due {
@@ -1092,6 +1105,7 @@ impl TrackedEntity {
                         head,
                         on_ground,
                         false,
+                        meta_bytes.as_ref(),
                     );
                 }
                 if crowd_tier_due {
@@ -1108,6 +1122,7 @@ impl TrackedEntity {
                         head,
                         on_ground,
                         false,
+                        meta_bytes.as_ref(),
                     );
                 }
             }
@@ -1115,11 +1130,12 @@ impl TrackedEntity {
         Some(PlayerTickUpdate {
             tracked: Arc::clone(self),
             pos: current_pos,
-            has_urgent,
+            force_pos_sync,
             half_tier_due,
             quarter_tier_due,
             crowd_tier_due,
             full,
+            meta_only,
             half,
             quarter,
             crowd,
@@ -3181,27 +3197,36 @@ impl EntityTracker {
         if dist_sq <= full_dist_sq && dist_sq <= crowd_full_cutoff_sq {
             Some(&upd.full)
         } else if dist_sq <= half_dist_sq && dist_sq <= crowd_half_cutoff_sq {
-            if upd.has_urgent {
+            if upd.force_pos_sync {
                 Some(upd.sync.as_ref().unwrap_or(&upd.full))
             } else if upd.half_tier_due {
-                upd.half.as_ref().or(upd.sync.as_ref())
+                upd.half
+                    .as_ref()
+                    .or(upd.meta_only.as_ref())
+                    .or(upd.sync.as_ref())
             } else {
-                None
+                upd.meta_only.as_ref()
             }
         } else if dist_sq > crowd_half_cutoff_sq {
-            if upd.has_urgent {
+            if upd.force_pos_sync {
                 Some(upd.sync.as_ref().unwrap_or(&upd.full))
             } else if upd.crowd_tier_due {
-                upd.crowd.as_ref().or(upd.sync.as_ref())
+                upd.crowd
+                    .as_ref()
+                    .or(upd.meta_only.as_ref())
+                    .or(upd.sync.as_ref())
             } else {
                 None
             }
-        } else if upd.has_urgent {
+        } else if upd.force_pos_sync {
             Some(upd.sync.as_ref().unwrap_or(&upd.full))
         } else if upd.quarter_tier_due {
-            upd.quarter.as_ref().or(upd.sync.as_ref())
+            upd.quarter
+                .as_ref()
+                .or(upd.meta_only.as_ref())
+                .or(upd.sync.as_ref())
         } else {
-            None
+            upd.meta_only.as_ref()
         }
     }
 

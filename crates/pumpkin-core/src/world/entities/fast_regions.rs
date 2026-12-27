@@ -1,7 +1,7 @@
-//! Coarse 128-block (8-chunk) spatial region partitioner for O(N) parallel entity ticking.
+//! Coarse 32-block (2-chunk) spatial region partitioner for O(N) parallel entity ticking.
 //!
-//! Occupied 128×128 block cells that are Chebyshev-1 adjacent are merged via Union-Find so
-//! any two entities in different parallel regions are strictly more than 128 blocks apart.
+//! Occupied 32×32 block cells that are Chebyshev-1 adjacent are merged via Union-Find so
+//! any two entities in different parallel regions are strictly more than 32 blocks apart.
 //! Each region retains ascending vanilla entity-list order.
 
 use std::cmp::Reverse;
@@ -17,8 +17,8 @@ use crate::plugin::PluginManager;
 
 use super::entity_islands;
 
-/// Bit shift mapping block coordinates to 128-block (8-chunk) coarse cells.
-const COARSE_BLOCK_SHIFT: i32 = 7;
+/// Bit shift mapping block coordinates to 32-block (2-chunk) coarse cells.
+const COARSE_BLOCK_SHIFT: i32 = 5;
 
 /// Output of [`partition_fast_regions`].
 pub(in crate::world) struct FastRegionPlan {
@@ -147,7 +147,7 @@ fn build_regions(
     }
 }
 
-/// Partitions `tickable` entities into spatially separated 128-block connected components
+/// Partitions `tickable` entities into spatially separated 32-block connected components
 /// plus a sequential tail for entities with global, mounted, or serial-only requirements.
 #[must_use]
 pub(in crate::world) fn partition_fast_regions(
@@ -206,29 +206,98 @@ mod tests {
 
     #[test]
     fn separates_100_distant_towns_into_100_disjoint_regions() {
-        let positions: Vec<Option<(f64, f64)>> = (0..100)
-            .map(|i| Some((f64::from(i) * 400.0, 0.0)))
-            .collect();
+        // 100 towns spaced 400 blocks apart with mobs spread ±150 blocks around each town
+        // (100-block gap between neighboring towns' loaded mobs).
+        let offsets = [
+            -150.0, -120.0, -90.0, -60.0, -30.0, 0.0, 30.0, 60.0, 90.0, 120.0, 150.0,
+        ];
+        let mut positions = Vec::with_capacity(100 * offsets.len());
+        for town in 0..100 {
+            let center = f64::from(town) * 400.0;
+            for offset in offsets {
+                positions.push(Some((center + offset, 0.0)));
+            }
+        }
         let plan = partition_positions(&positions);
         assert_eq!(plan.parallel_regions.len(), 100);
         assert!(plan.serial_tail.is_empty());
+        assert!(
+            plan.parallel_regions
+                .iter()
+                .all(|region| region.len() == offsets.len())
+        );
         let mut seen: Vec<usize> = plan.parallel_regions.into_iter().flatten().collect();
         seen.sort_unstable();
-        assert_eq!(seen, (0..100).collect::<Vec<_>>());
+        assert_eq!(seen, (0..positions.len()).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn separates_100_towns_with_64_block_gap() {
+        // ±168 blocks around 400-block town centers leaves a 64-block gap between towns.
+        let offsets = [
+            -168.0, -140.0, -110.0, -80.0, -50.0, -20.0, 10.0, 40.0, 70.0, 100.0, 130.0, 160.0,
+            168.0,
+        ];
+        let mut positions = Vec::with_capacity(100 * offsets.len());
+        for town in 0..100 {
+            let center = f64::from(town) * 400.0;
+            for offset in offsets {
+                positions.push(Some((center + offset, 0.0)));
+            }
+        }
+        let plan = partition_positions(&positions);
+        assert_eq!(plan.parallel_regions.len(), 100);
+        assert!(plan.serial_tail.is_empty());
+    }
+
+    #[test]
+    fn merges_entities_32_to_63_blocks_apart_and_separates_65_plus() {
+        // Adjacent 32-block cells (32..=63 block separation from origin) merge.
+        assert_eq!(
+            partition_positions(&[Some((0.0, 0.0)), Some((32.0, 0.0))])
+                .parallel_regions
+                .len(),
+            1
+        );
+        assert_eq!(
+            partition_positions(&[Some((0.0, 0.0)), Some((63.0, 0.0))])
+                .parallel_regions
+                .len(),
+            1
+        );
+        // Non-adjacent cells (>= 65 blocks apart) stay separate.
+        assert_eq!(
+            partition_positions(&[Some((0.0, 0.0)), Some((65.0, 0.0))])
+                .parallel_regions
+                .len(),
+            2
+        );
+        assert_eq!(
+            partition_positions(&[Some((10.0, 0.0)), Some((75.0, 0.0))])
+                .parallel_regions
+                .len(),
+            2
+        );
+        assert_eq!(
+            partition_positions(&[Some((31.0, 0.0)), Some((96.0, 0.0))])
+                .parallel_regions
+                .len(),
+            2
+        );
     }
 
     #[test]
     fn merges_chebyshev_adjacent_cells_and_separates_gap_cells() {
         // Cells (0,0), (1,0), (0,1), (-1,1) form one connected component.
-        // Cell (3,0) is separated by two empty columns (x=256..384 gap).
+        // Cell (3,0) is separated by empty column x=64..96.
         let positions = [
-            Some((10.0, 10.0)),    // 0: cell (0, 0)
-            Some((140.0, 10.0)),   // 1: cell (1, 0) - east neighbor
-            Some((390.0, 10.0)),   // 2: cell (3, 0) - disjoint
-            Some((10.0, 140.0)),   // 3: cell (0, 1) - south neighbor
-            Some((-10.0, 140.0)),  // 4: cell (-1, 1) - south-west neighbor
-            Some((400.0, 20.0)),   // 5: cell (3, 0) - same disjoint town
-            Some((-120.0, 140.0)), // 6: cell (-1, 1) - merged cluster
+            Some((10.0, 10.0)),   // 0: cell (0, 0)
+            Some((42.0, 10.0)),   // 1: cell (1, 0) - east neighbor
+            Some((100.0, 10.0)),  // 2: cell (3, 0) - disjoint
+            Some((10.0, 42.0)),   // 3: cell (0, 1) - south neighbor
+            Some((-10.0, 42.0)),  // 4: cell (-1, 1) - south-west neighbor
+            Some((110.0, 20.0)),  // 5: cell (3, 0) - same disjoint town
+            Some((-25.0, 42.0)),  // 6: cell (-1, 1) - merged cluster
         ];
         let plan = partition_positions(&positions);
         assert_eq!(plan.parallel_regions.len(), 2);
@@ -258,11 +327,11 @@ mod tests {
     fn preserves_ascending_order_across_transitive_chain_merge() {
         // Indices interleaved across two cells that are only bridged by index 4 in the middle.
         let positions = [
-            Some((10.0, 10.0)),  // 0: cell (0, 0)
-            Some((260.0, 10.0)), // 1: cell (2, 0)
-            Some((20.0, 20.0)),  // 2: cell (0, 0)
-            Some((270.0, 20.0)), // 3: cell (2, 0)
-            Some((135.0, 15.0)), // 4: cell (1, 0) - bridges (0,0) and (2,0)
+            Some((10.0, 10.0)), // 0: cell (0, 0)
+            Some((70.0, 10.0)), // 1: cell (2, 0)
+            Some((20.0, 20.0)), // 2: cell (0, 0)
+            Some((80.0, 20.0)), // 3: cell (2, 0)
+            Some((40.0, 15.0)), // 4: cell (1, 0) - bridges (0,0) and (2,0)
         ];
         let plan = partition_positions(&positions);
         assert_eq!(plan.parallel_regions.len(), 1);

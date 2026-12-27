@@ -194,6 +194,7 @@ impl World {
         let audible_chunks = f64::from(volume.max(1.0)).ceil() as i32;
         let chunk_pos = BlockPos::floored_v(*position).chunk_position();
 
+        let world_age = self.get_world_age();
         let mut packet_data = None;
         let mut encode_failed = false;
         self.for_each_player_in_chunk_radius(chunk_pos, audible_chunks, |p| {
@@ -203,6 +204,9 @@ impl World {
             let ClientPlatform::Java(java_client) = p.client.as_ref() else {
                 return;
             };
+            if !java_client.try_consume_sound_slot(world_age) {
+                return;
+            }
             let data = match &packet_data {
                 Some(data) => data,
                 None => match JavaClient::encode_packet(&packet) {
@@ -242,6 +246,7 @@ impl World {
         let chunk_pos = BlockPos::floored_v(*position).chunk_position();
 
         let excluded_id = player.gameprofile.id;
+        let world_age = self.get_world_age();
         let mut packet_data = None;
         let mut encode_failed = false;
         self.for_each_player_in_chunk_radius(chunk_pos, audible_chunks, |p| {
@@ -251,6 +256,9 @@ impl World {
             let ClientPlatform::Java(java_client) = p.client.as_ref() else {
                 return;
             };
+            if !java_client.try_consume_sound_slot(world_age) {
+                return;
+            }
             let data = match &packet_data {
                 Some(data) => data,
                 None => match JavaClient::encode_packet(&packet) {

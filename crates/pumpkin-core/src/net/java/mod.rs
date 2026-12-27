@@ -1,7 +1,7 @@
 use pumpkin_protocol::java::client::play::{CChunkBatchEnd, CChunkBatchStart, CPlayDisconnect};
 use pumpkin_world::level::SyncChunk;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 use std::{io::Write, sync::Arc};
 
@@ -244,6 +244,8 @@ pub struct JavaClient {
     has_packet_sent_handlers: Arc<AtomicBool>,
     /// Compression threshold configured on the outbound encoder, or `usize::MAX` if disabled.
     compression_threshold: AtomicUsize,
+    /// Packed `(tick_key, count)` window for per-viewer per-tick outbound sound rate limiting.
+    sound_rate_window: AtomicU64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -313,6 +315,7 @@ impl JavaClient {
             writer_in_transform: Arc::new(AtomicBool::new(false)),
             has_packet_sent_handlers,
             compression_threshold,
+            sound_rate_window: AtomicU64::new(0),
         }
     }
 
@@ -371,6 +374,34 @@ impl JavaClient {
             .max_pending_chunk_kb
             .saturating_mul(1024);
         max_chunk_bytes > 0 && self.pending_bytes.load(Ordering::Relaxed) >= max_chunk_bytes
+    }
+
+    /// Consumes one per-tick outbound sound slot for this client, returning `false`
+    /// when `networking.max-sounds-per-player-per-tick` has already been reached for `world_age`.
+    #[must_use]
+    pub fn try_consume_sound_slot(&self, world_age: i64) -> bool {
+        let limit = pumpkin_config::beetroot::get()
+            .networking
+            .max_sounds_per_player_per_tick;
+        if limit == 0 {
+            return true;
+        }
+        // Offset by 1 so `world_age == 0` never collides with the initial `0` sentinel.
+        let tick_key = (world_age.max(0) as u64).wrapping_add(1) << 16;
+        self.sound_rate_window
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                if (cur & !0xFFFFu64) == tick_key {
+                    let count = (cur & 0xFFFFu64) as u16;
+                    if count >= limit {
+                        None
+                    } else {
+                        Some(tick_key | u64::from(count + 1))
+                    }
+                } else {
+                    Some(tick_key | 1)
+                }
+            })
+            .is_ok()
     }
 
     /// Enqueues a non-critical movement, velocity, or head-rotation packet

@@ -2563,14 +2563,30 @@ impl LivingEntity {
                     }
                 }
 
+                let max_collisions = pumpkin_config::beetroot::get()
+                    .entity_tick
+                    .max_entity_collisions;
+                let mut collisions = 0usize;
                 for entity in entity_slots.iter().filter_map(|&slot| entities.get(slot)) {
+                    if max_collisions > 0 && collisions >= max_collisions {
+                        return;
+                    }
                     entity.push(dyn_self);
+                    collisions += 1;
                 }
                 for part in parts {
+                    if max_collisions > 0 && collisions >= max_collisions {
+                        return;
+                    }
                     part.push(dyn_self);
+                    collisions += 1;
                 }
                 for player in player_slots.iter().filter_map(|&slot| players.get(slot)) {
+                    if max_collisions > 0 && collisions >= max_collisions {
+                        return;
+                    }
                     player.push(dyn_self);
+                    collisions += 1;
                 }
             },
         );
@@ -2636,7 +2652,15 @@ impl LivingEntity {
             }
         }
 
-        for entity in pushable {
+        let max_collisions = pumpkin_config::beetroot::get()
+            .entity_tick
+            .max_entity_collisions;
+        let limit = if max_collisions > 0 {
+            max_collisions
+        } else {
+            usize::MAX
+        };
+        for entity in pushable.into_iter().take(limit) {
             let mob = dyn_self.get_mob();
             if let Some(mob) = mob {
                 mob.do_push(&entity);

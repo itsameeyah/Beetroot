@@ -14,7 +14,9 @@ type Registry = Vec<Arc<dyn EntityBase>>;
 type PlayerRegistry = Vec<Arc<Player>>;
 type Cell = [i32; 3];
 
-const CELL_SIZE: f64 = 4.0;
+// Chunk-column cell size minimizes cell-boundary write-lock acquisitions during ticking
+// and keeps 16-40 block spatial queries to compact cell ranges.
+const CELL_SIZE: f64 = 16.0;
 // This limits index allocation, not entity size or query coverage.
 const MAX_ENTITY_CELLS: u64 = 64;
 
@@ -915,6 +917,25 @@ mod tests {
             .iter()
             .map(|entity| entity.get_entity().entity_id)
             .collect()
+    }
+
+    #[test]
+    fn cell_size_16_keeps_queries_compact_and_marks_huge_bounds_oversized() {
+        // A 40-block box around the origin spans at most 4x4x4 = 64 cells at CELL_SIZE = 16.0.
+        let query = BoundingBox::new(
+            Vector3::new(-20.0, 44.0, -20.0),
+            Vector3::new(20.0, 84.0, 20.0),
+        );
+        let range = CellRange::of(&query);
+        assert!(range.is_some_and(|r| r.count() <= 64));
+
+        // A 220x1x220 interaction box spans 210 cells and must route to `oversized`.
+        let wide = BoundingBox::new(
+            Vector3::new(-10.0, 64.0, -110.0),
+            Vector3::new(210.0, 65.0, 110.0),
+        );
+        assert!(CellRange::of(&wide).is_some_and(|r| r.count() > MAX_ENTITY_CELLS));
+        assert!(Index::entity_range(&wide).is_none());
     }
 
     #[tokio::test]
