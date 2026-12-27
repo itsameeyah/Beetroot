@@ -55,6 +55,18 @@ Every single benchmark — including all original scenarios, Civ-event town/team
 | `20_join_storm_1000` (`80/200/8`) | **20.00** | **31.4 ms** | — | — | **110.9 MB/s (887 Mbps)** | 49.6% Simulation-0 | 1,987 |
 | `22_civ_teams_1000` (`80/200/8`) | **20.00** | **14.2 ms** | — | — | **29.4 MB/s (235 Mbps)** | 24.1% Simulation-0 | 2,408 |
 
+### Phase 19 — Full 5-Server Remote Rematch (`rematch-beetroot-vs-all.md`, `view=8, sim=4`, 1 Gbps LAN)
+
+| Scenario | **Beetroot (LTO)** | Stock Pumpkin 0.3.1 | Calcite v1.0.2 | ShreddedPaper 26.3-19 | Paper 26.4.1-93 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **`04_cluster_500`** | **20.00 TPS / 8.7 ms** (46.9 MB/s, 1.06 GB) | 7.08 TPS / 141.3 ms (111.6 MB/s, 6.93 GB) | 20.00 (11.8 ext) / 18.7 ms (111.7 MB/s) | 20.00 TPS / 38.1 ms (73.8 MB/s, 5.85 GB) | 3.60 TPS / 1,206 ms (281/500) |
+| **`05_cluster_1000`** | **20.00 TPS / 19.4 ms** (78.6 MB/s, 1.98 GB) | OOM / 20.25 GB (10.95 ext) | 15.88 (9.15 ext) / 71.8 ms (111.4 MB/s) | 9.44 TPS / 106.3 ms (97.1 MB/s, 12.19 GB) | 3.40 TPS / 2,542 ms (304/1000) |
+| **`22_civ_teams_1000`** | **20.00 TPS / 9.8 ms** (31.0 MB/s, 2.35 GB) | 5.60 TPS / 178.7 ms (111.2 MB/s, 6.46 GB) | 13.86 (10.4 ext) / 119.2 ms (111.4 MB/s) | 20.00 TPS / 41.6 ms (98.2 MB/s, 7.27 GB) | 0.80 TPS / 7,014 ms (365/1000) |
+| **`06_spread_100`** | **20.00 TPS / 9.3 ms** (316.7 ch/s, 2.45 GB) | 20.00 TPS / 8.1 ms (96.2 ch/s, 1.76 GB) | 2.28 TPS / 157.0 ms (798.8 ch/s) | 20.00 TPS / 15.4 ms (137.6 ch/s, 6.27 GB) | 9.92 TPS / 41.0 ms (126.1 ch/s) |
+| **`09_spread_1000`** | **20.00 TPS / 27.0 ms** (5.29 GB) | 20.00 TPS / 23.2 ms (9.87 GB) | 0.12 TPS / 361.6 ms | 0.42 TPS / 12,240 ms (10.34 GB) | 3.50 TPS / 2,735 ms (294/1000) |
+| **`11_chunk_gen_20`** | **20.00 TPS / 6.7 ms** (786 ch/s, 1.38 GB) | 20.00 TPS / 21.6 ms (900 ch/s, 1.12 GB) | 20.00 TPS / 21.4 ms (972 ch/s) | 18.85 TPS / 16.6 ms (433 ch/s, 5.43 GB) | 16.67 TPS / 27.0 ms (468 ch/s) |
+| **`12_chunk_load_20`** | **20.00 TPS / 6.0 ms** (**923 ch/s**, 1.92 GB) | 20.00 TPS / 25.7 ms (832 ch/s, 1.87 GB) | 20.00 TPS / 24.6 ms (847 ch/s) | 19.73 TPS / 12.4 ms (833 ch/s, 6.47 GB) | 18.88 TPS / 22.0 ms (918 ch/s) |
+
 ---
 
 ## Completed Phases
@@ -140,16 +152,25 @@ Every single benchmark — including all original scenarios, Civ-event town/team
 - **Voice Benchmark Harness (`mcbot` + `pumpkin_bench.py`):**
   - Added full SVC v21 TCP+UDP client + 50 Hz Opus talkers to `mcbot` and 3 new remote voice stress scenarios (`26_voice_cluster_500`, `27_voice_cluster_1000`, `28_voice_teams_1000`), all locked at **20.00 TPS** and **< 1 Gbps** combined TCP+UDP!
 
+### Phases 17 & 18 — Cached 8×8 Centroid Crowd LOD, `max-visible-players`, Visibility Cadence, Spawn Ring Priority & Stability Pass (`8d307e0`)
+- Replaced per-player O(N²) Crowd LOD partial sorts with cached 8×8 cell player-centroid cutoffs (`cutoff-update-interval-ticks: 8`), cutting 1,000-player steady MSPT almost in half while keeping bandwidth tight (`78.6 MB/s` on `05_cluster_1000`, `46.9 MB/s` on `04_cluster_500`).
+- Added ShreddedPaper-style configurable sub-chunk visibility pairing interval (`visibility-update-interval-ticks: 4`; chunk crossings, joins, teleports, and small worlds `≤ 8` players remain instant).
+- Added hot-reloadable `entity-lod.crowd.max-visible-players` (default `0` = unlimited) with 15% boundary hysteresis and spectator-safe quota accounting.
+- Added first-dibs initial-spawn 7×7 chunk ring priority in the round-robin chunk pacer so newly joining clients load nearby terrain immediately even on 2,500-player servers.
+- Completed a full stability audit & fix pass (11 edge cases fixed across voice TCP rate limiting, spatial range guards, group join/leave races, `/beetroot reload` voice sync, `connection_id` guards, hurt velocity bypass, low-VD spawn rings, and `SeqCst` deferred entity removal) — **100% of workspace tests passing** (`457/457` `pumpkin-world`, `1,607/1,607` `pumpkin-core`, Clippy `-D warnings` clean).
+
+### Phase 20 — Full Beetroot Rebranding Pass (`b58e4e7`)
+- Custom 16-line truecolor pixel-art Beetroot ANSI startup banner, `Beetroot` Java F3 client brand, default Java/Bedrock MOTD, Bedrock world/server name, all 25 locale files (`Beetroot %s`), `/version` & `/pumpkin` upstream attribution, crash reports, and disabled upstream Pumpkin telemetry, update checker, and `bug_report` links by default while preserving 100% upstream Pumpkin plugin/WIT/ABI, `pumpkin.toml`, and world compatibility.
+
 ---
 
 ## Next Up & Future Backlog
+- **Flashback Server-Side Replay Recording (Stretch Goal):**
+  - Native built-in server-side replay recorder producing Flashback-compatible replay files directly inside Beetroot (zero external mod/plugin overhead, async chunked I/O off the tick thread).
 - **Block-Placing & Breaking Stress Benchmark (`mcbot` + `pumpkin_bench.py`):**
   - Add a benchmark where hundreds of bots actively place/break blocks in a shared area to test block-change broadcasts, `encoded_chunk_cache` invalidation, lighting, and neighbor updates.
 - **Live Client Voice + `/perf` + `/tpsbar` Playtest:**
   - Spin up a live Beetroot server with 1,000 bots (including active SVC voice bots) so you can join with the real Simple Voice Chat client mod and test `/perf`, `/tpsbar`, and crowd voice scaling firsthand.
-- **Flashback Server-Side Replay Recording (Stretch Goal):**
-  - Native built-in server-side replay recorder producing Flashback-compatible replay files directly inside Beetroot (zero external mod/plugin overhead, async chunked I/O off the tick thread).
-- **Scale-up ladder:** `1,500 → 2,000 → 2,500` bots to find the next ceiling on the 7800X3D.
+- **Scale-up ladder:** `1,500 → 2,000 → 2,500` bots (with & without `max-visible-players`).
 - **Auto-sized high-RAM unloaded chunk LRU cache** (configurable in `beetroot.yml`, `0 = auto` % of system RAM) for faster re-loading of modified/custom worlds.
 - **Vanilla / Paper PvP combat & knockback parity + low-ping feel** (immediate combat/knockback flush, tighter tick-boundary coalescing, `TCP_NODELAY` verification, knockback parity tuning).
-- **Final clean rematch benchmark** (this `LTO=thin` Beetroot build vs Stock Pumpkin, Calcite, Paper, and ShreddedPaper under identical remote test conditions).
