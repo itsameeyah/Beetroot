@@ -192,10 +192,49 @@ struct AwaitingDelivery {
     earlier: Vec<u64>,
 }
 
+/// Snapshot of the chunk state held by the client while an unload is deferred.
+#[derive(Debug)]
+struct DeferredUnload {
+    chunk_ref: Weak<ChunkData>,
+    content_revision: u64,
+    block_entity_revision: u64,
+    light_populated: bool,
+}
+
+impl DeferredUnload {
+    fn snapshot(chunk: &Arc<ChunkData>) -> Self {
+        Self {
+            chunk_ref: Arc::downgrade(chunk),
+            content_revision: chunk.content_revision.load(Ordering::Acquire),
+            block_entity_revision: chunk
+                .block_entity_snapshot_revision
+                .load(Ordering::Acquire),
+            light_populated: chunk.light_populated.load(Ordering::Acquire),
+        }
+    }
+
+    fn is_fresh_for(&self, chunk: &Arc<ChunkData>) -> bool {
+        let Some(held) = self.chunk_ref.upgrade() else {
+            return false;
+        };
+
+        Arc::ptr_eq(&held, chunk)
+            && held.content_revision.load(Ordering::Acquire) == self.content_revision
+            && held
+                .block_entity_snapshot_revision
+                .load(Ordering::Acquire)
+                == self.block_entity_revision
+            && held.light_populated.load(Ordering::Acquire) == self.light_populated
+    }
+}
+
 #[derive(Debug)]
 pub struct ChunkSender {
     pub pending_chunks: FxHashSet<Vector2<i32>>,
     sent_chunks: FxHashSet<Vector2<i32>>,
+    /// Java chunks kept on the client across a 1-chunk hysteresis ring past `view_distance`.
+    /// Entries snapshot the chunk identity and revisions when deferred so any mutation forces a re-send.
+    deferred_unloads: FxHashMap<Vector2<i32>, DeferredUnload>,
     /// Committed Bedrock chunks whose packets are still being encoded.
     awaiting_delivery: FxHashMap<Vector2<i32>, AwaitingDelivery>,
     /// Failed Bedrock encode attempts per chunk.
@@ -223,6 +262,7 @@ impl ChunkSender {
         Self {
             pending_chunks: FxHashSet::default(),
             sent_chunks: FxHashSet::default(),
+            deferred_unloads: FxHashMap::default(),
             awaiting_delivery: FxHashMap::default(),
             encode_failures: FxHashMap::default(),
             parked_chunks: FxHashMap::default(),
@@ -240,6 +280,7 @@ impl ChunkSender {
     pub fn reset(&mut self) {
         self.pending_chunks.clear();
         self.sent_chunks.clear();
+        self.deferred_unloads.clear();
         self.awaiting_delivery.clear();
         self.encode_failures.clear();
         self.parked_chunks.clear();
@@ -398,6 +439,7 @@ impl ChunkSender {
     pub fn mark_sent_out_of_band(&mut self, pos: Vector2<i32>) {
         self.pending_chunks.remove(&pos);
         self.parked_chunks.remove(&pos);
+        self.deferred_unloads.remove(&pos);
         self.awaiting_delivery.remove(&pos);
         self.encode_failures.remove(&pos);
         self.sent_chunks.insert(pos);
@@ -427,11 +469,13 @@ impl ChunkSender {
     pub fn enqueue_chunk(&mut self, pos: Vector2<i32>) {
         // A Bedrock dispatch still encoding keeps its marker until it resolves
         self.parked_chunks.remove(&pos);
+        self.deferred_unloads.remove(&pos);
         self.pending_chunks.insert(pos);
     }
 
     pub fn unload_chunk(&mut self, client: &ClientPlatform, pos: Vector2<i32>) {
         self.pending_chunks.remove(&pos);
+        self.deferred_unloads.remove(&pos);
         self.awaiting_delivery.remove(&pos);
         self.encode_failures.remove(&pos);
         self.parked_chunks.remove(&pos);
@@ -441,6 +485,59 @@ impl ChunkSender {
         {
             java_client.try_send_packet(&CUnloadChunk::new(pos.x, pos.y));
         }
+    }
+
+    /// Defers unloading a ready Java chunk inside `keep_zone` so brief border crossings
+    /// avoid an unload + re-send round trip, snapshotting its revision to detect mutations.
+    pub fn defer_or_unload_chunk(
+        &mut self,
+        client: &ClientPlatform,
+        level: &Level,
+        pos: Vector2<i32>,
+        keep_zone: Cylindrical,
+    ) {
+        if matches!(client, ClientPlatform::Java(_))
+            && self.is_chunk_ready(&pos)
+            && keep_zone.is_within_distance(pos.x, pos.y)
+            && let Some(chunk) = level.loaded_chunks.get(&pos)
+        {
+            self.pending_chunks.remove(&pos);
+            self.parked_chunks.remove(&pos);
+            self.deferred_unloads
+                .insert(pos, DeferredUnload::snapshot(chunk.value()));
+            return;
+        }
+        self.unload_chunk(client, pos);
+    }
+
+    /// Unloads any deferred chunks that have fallen outside `keep_zone`.
+    pub fn flush_deferred_unloads(&mut self, client: &ClientPlatform, keep_zone: Cylindrical) {
+        if self.deferred_unloads.is_empty() {
+            return;
+        }
+        let expired: Vec<Vector2<i32>> = self
+            .deferred_unloads
+            .keys()
+            .copied()
+            .filter(|pos| !keep_zone.is_within_distance(pos.x, pos.y))
+            .collect();
+        for pos in expired {
+            self.unload_chunk(client, pos);
+        }
+    }
+
+    /// Retains a deferred chunk without re-sending if the client still holds the exact
+    /// unmodified [`ChunkData`]; otherwise enqueues it. Returns `true` when retained.
+    pub fn retain_or_enqueue_chunk(&mut self, level: &Level, pos: Vector2<i32>) -> bool {
+        if let Some(deferred) = self.deferred_unloads.remove(&pos)
+            && self.is_chunk_ready(&pos)
+            && let Some(chunk) = level.loaded_chunks.get(&pos)
+            && deferred.is_fresh_for(chunk.value())
+        {
+            return true;
+        }
+        self.enqueue_chunk(pos);
+        false
     }
 
     fn collect_sorted_candidates(
@@ -1253,6 +1350,80 @@ mod tests {
 
         assert!(!sender.pending_chunks.contains(&position));
         assert!(sender.parked_chunks.contains_key(&position));
+    }
+
+    #[test]
+    fn deferred_unload_snapshot_detects_mutations_and_replacement() {
+        let pos = Vector2::new(3, 4);
+        let chunk = ChunkData::empty_sync(pos.x, pos.y);
+        let snapshot = DeferredUnload::snapshot(&chunk);
+        assert!(snapshot.is_fresh_for(&chunk));
+
+        chunk.content_revision.fetch_add(1, Ordering::Release);
+        assert!(!snapshot.is_fresh_for(&chunk));
+
+        let snapshot = DeferredUnload::snapshot(&chunk);
+        chunk
+            .block_entity_snapshot_revision
+            .fetch_add(1, Ordering::Release);
+        assert!(!snapshot.is_fresh_for(&chunk));
+
+        let snapshot = DeferredUnload::snapshot(&chunk);
+        chunk.light_populated.store(true, Ordering::Release);
+        assert!(!snapshot.is_fresh_for(&chunk));
+
+        let snapshot = DeferredUnload::snapshot(&chunk);
+        let replacement = ChunkData::empty_sync(pos.x, pos.y);
+        assert!(!snapshot.is_fresh_for(&replacement));
+    }
+
+    #[test]
+    fn flush_deferred_unloads_removes_only_chunks_outside_keep_zone() {
+        let inside = Vector2::new(1, 0);
+        let outside = Vector2::new(12, 0);
+        let inside_chunk = ChunkData::empty_sync(inside.x, inside.y);
+        let outside_chunk = ChunkData::empty_sync(outside.x, outside.y);
+        let mut sender = ChunkSender::new();
+        sender.mark_sent_out_of_band(inside);
+        sender.mark_sent_out_of_band(outside);
+        sender
+            .deferred_unloads
+            .insert(inside, DeferredUnload::snapshot(&inside_chunk));
+        sender
+            .deferred_unloads
+            .insert(outside, DeferredUnload::snapshot(&outside_chunk));
+
+        let Some(vd) = NonZero::new(5) else {
+            return;
+        };
+        let keep_zone = Cylindrical::new(Vector2::new(0, 0), vd);
+        sender.flush_deferred_unloads(&ClientPlatform::simulated_player(false), keep_zone);
+
+        assert!(sender.deferred_unloads.contains_key(&inside));
+        assert!(sender.is_chunk_ready(&inside));
+        assert!(!sender.deferred_unloads.contains_key(&outside));
+        assert!(!sender.is_chunk_sent(&outside));
+    }
+
+    #[test]
+    fn reset_and_direct_enqueue_clear_deferred_unloads() {
+        let pos = Vector2::new(-2, 3);
+        let chunk = ChunkData::empty_sync(pos.x, pos.y);
+        let mut sender = ChunkSender::new();
+        sender.mark_sent_out_of_band(pos);
+        sender
+            .deferred_unloads
+            .insert(pos, DeferredUnload::snapshot(&chunk));
+
+        sender.enqueue_chunk(pos);
+        assert!(!sender.deferred_unloads.contains_key(&pos));
+        assert!(sender.pending_chunks.contains(&pos));
+
+        sender
+            .deferred_unloads
+            .insert(pos, DeferredUnload::snapshot(&chunk));
+        sender.reset();
+        assert!(sender.deferred_unloads.is_empty());
     }
 
     fn batch_for(position: Vector2<i32>, epoch_snapshot: u32) -> PreparedBatch {

@@ -166,16 +166,27 @@ pub fn update_position(player: &Arc<Player>) {
     let (loading, unloading) = Cylindrical::changed_chunks(old_cylindrical, new_cylindrical);
     let loading_chunks: Vec<_> = loading.collect();
     let unloading_chunks: Vec<_> = unloading.collect();
+    let keep_zone = Cylindrical::new(new_chunk_center, view_distance.saturating_add(1));
+    sender.flush_deferred_unloads(&player.client, keep_zone);
     for pos in &unloading_chunks {
-        sender.unload_chunk(&player.client, *pos);
+        sender.defer_or_unload_chunk(&player.client, level, *pos, keep_zone);
     }
+    let mut retained_chunks = Vec::new();
     for pos in &loading_chunks {
-        sender.enqueue_chunk(*pos);
+        if sender.retain_or_enqueue_chunk(level, *pos) {
+            retained_chunks.push(*pos);
+        }
     }
     level.mark_chunks_as_newly_watched(&loading_chunks);
     let chunks_to_clean = level.mark_chunks_as_not_watched(unloading_chunks);
     player.watched_section.store(new_cylindrical);
     drop(sender);
+
+    if !retained_chunks.is_empty() {
+        world
+            .entity_tracker
+            .update_player_chunks(player, &world, &retained_chunks);
+    }
 
     schedule_chunk_cleanup(&world, chunks_to_clean);
 

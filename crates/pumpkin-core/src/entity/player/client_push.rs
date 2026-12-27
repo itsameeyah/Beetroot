@@ -26,6 +26,16 @@ pub struct PendingPlayerVelocity {
 /// Most ticks a Bedrock motion and the answering `PlayerAuthInput` take together.
 const MAX_ROUND_TRIP_TICKS: u32 = 9;
 const RESIDUAL_HISTORY: usize = MAX_ROUND_TRIP_TICKS as usize + 1;
+/// Minimum squared velocity delta (`0.05` blocks/tick) before broadcasting a non-hurt
+/// player velocity update to Java watchers, suppressing crowd-nudge packet spam.
+const WATCHER_VELOCITY_MIN_DELTA_SQ: f64 = 0.0025;
+
+#[inline]
+fn should_broadcast_player_velocity(velocity: Vector3<f64>, last_sent: Vector3<f64>) -> bool {
+    (velocity - last_sent).length_squared() > WATCHER_VELOCITY_MIN_DELTA_SQ
+        || (last_sent.length_squared() > WATCHER_VELOCITY_MIN_DELTA_SQ
+            && velocity.length_squared() == 0.0)
+}
 
 /// Push velocity a Bedrock client carries from the server's push motions.
 ///
@@ -153,28 +163,28 @@ impl Player {
             };
         }
         let mut pending = None;
-        if entity.velocity_dirty.swap(false, Ordering::SeqCst)
-            && entity.velocity_changed_since_sent()
-        {
-            // Vanilla `needsSync`: watchers only, Java clients predict their own pushes
+        if entity.velocity_dirty.swap(false, Ordering::SeqCst) {
             let velocity = entity.velocity.load();
-            entity.last_sent_velocity.store(velocity);
-            let packet = CEntityVelocity::new(entity.entity_id.into(), velocity);
-            match JavaClient::encode_packet(&packet) {
-                Ok(java_packet) => {
-                    pending = Some(PendingPlayerVelocity {
-                        entity_id: entity.entity_id,
-                        java_packet,
-                        velocity,
-                    });
-                }
-                Err(pumpkin_protocol::ser::WritingError::UnsupportedVersion(_)) => {}
-                Err(err) => {
-                    tracing::error!(
-                        "Failed to serialize player velocity packet for entity {}: {}",
-                        entity.entity_id,
-                        err
-                    );
+            if should_broadcast_player_velocity(velocity, entity.last_sent_velocity.load()) {
+                // Vanilla `needsSync`: watchers only, Java clients predict their own pushes
+                entity.last_sent_velocity.store(velocity);
+                let packet = CEntityVelocity::new(entity.entity_id.into(), velocity);
+                match JavaClient::encode_packet(&packet) {
+                    Ok(java_packet) => {
+                        pending = Some(PendingPlayerVelocity {
+                            entity_id: entity.entity_id,
+                            java_packet,
+                            velocity,
+                        });
+                    }
+                    Err(pumpkin_protocol::ser::WritingError::UnsupportedVersion(_)) => {}
+                    Err(err) => {
+                        tracing::error!(
+                            "Failed to serialize player velocity packet for entity {}: {}",
+                            entity.entity_id,
+                            err
+                        );
+                    }
                 }
             }
         }
@@ -279,6 +289,31 @@ mod tests {
         assert_eq!(bedrock_round_trip_ticks(250), 5);
         assert_eq!(bedrock_round_trip_ticks(500), 9);
         assert_eq!(bedrock_round_trip_ticks(2000), 9);
+    }
+
+    #[test]
+    fn watcher_velocity_filter_suppresses_micro_pushes() {
+        let zero = Vector3::default();
+        assert!(!should_broadcast_player_velocity(
+            Vector3::new(0.02, 0.0, 0.0),
+            zero
+        ));
+        assert!(!should_broadcast_player_velocity(
+            Vector3::new(0.049, 0.0, 0.0),
+            zero
+        ));
+        assert!(should_broadcast_player_velocity(
+            Vector3::new(0.06, 0.0, 0.0),
+            zero
+        ));
+        assert!(should_broadcast_player_velocity(
+            zero,
+            Vector3::new(0.06, 0.0, 0.0)
+        ));
+        assert!(!should_broadcast_player_velocity(
+            zero,
+            Vector3::new(0.03, 0.0, 0.0)
+        ));
     }
 
     #[test]

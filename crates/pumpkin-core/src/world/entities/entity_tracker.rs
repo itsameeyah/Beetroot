@@ -1,6 +1,6 @@
 use std::cell::OnceCell;
 use std::sync::atomic::{
-    AtomicBool, AtomicU32,
+    AtomicBool, AtomicI64, AtomicU32,
     Ordering::{self, Relaxed},
 };
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
@@ -53,6 +53,10 @@ use crate::world::chunker::get_view_distance;
 
 /// Vanilla `ServerEntity.sendChanges`: framed maps are synced every 10 tracker ticks.
 const ITEM_FRAME_MAP_UPDATE_INTERVAL: u32 = 10;
+/// Vanilla/Paper player movement broadcast interval (10 Hz, matching `update_interval = 2`).
+const PLAYER_MOVE_FLUSH_INTERVAL_TICKS: i64 = 2;
+/// Distance squared threshold (`4` blocks) that bypasses player move throttling immediately.
+const PLAYER_MOVE_URGENT_DIST_SQ: f64 = 16.0;
 
 /// Vanilla `VecDeltaCodec.encode`: Java `Math.round` on the 1/4096
 fn encode_pos(value: f64) -> i64 {
@@ -388,6 +392,7 @@ pub struct TrackedEntity {
     pub last_section_pos: AtomicCell<Vector3<i32>>,
     pos_dirty: AtomicBool,
     pending_player_move: Mutex<Option<PendingPlayerMove>>,
+    last_player_move_flush_tick: AtomicI64,
     tick_count: AtomicU32,
     teleport_delay: AtomicU32,
     was_on_ground: AtomicBool,
@@ -437,6 +442,7 @@ impl TrackedEntity {
             last_section_pos: AtomicCell::new(last_section_pos),
             pos_dirty: AtomicBool::new(false),
             pending_player_move: Mutex::new(None),
+            last_player_move_flush_tick: AtomicI64::new(i64::MIN),
             tick_count: AtomicU32::new(0),
             teleport_delay: AtomicU32::new(0),
             was_on_ground: AtomicBool::new(on_ground),
@@ -557,19 +563,39 @@ impl TrackedEntity {
         extra_vel: Option<(Bytes, Vector3<f64>)>,
     ) -> Option<PlayerTickUpdate> {
         let player = self.entity.get_player()?;
-        let pending_move = self
-            .pending_player_move
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
         if !self.has_viewers() {
+            let _ = self
+                .pending_player_move
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
             return None;
         }
         let has_bedrock = self.has_bedrock_watchers();
         let mut raw_packets = Vec::with_capacity(4);
 
         let entity = self.entity.get_entity();
-        if entity.synched_data.is_dirty() {
+        let meta_dirty = entity.synched_data.is_dirty();
+        let world_age = world.get_world_age();
+        let last_flush = self.last_player_move_flush_tick.load(Relaxed);
+        let move_interval_due = last_flush == i64::MIN
+            || world_age.saturating_sub(last_flush) >= PLAYER_MOVE_FLUSH_INTERVAL_TICKS;
+        let urgent_move = move_interval_due || extra_vel.is_some() || meta_dirty;
+        let pending_move = {
+            let mut slot = self
+                .pending_player_move
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let should_take = urgent_move
+                || slot.as_ref().is_some_and(|pending| {
+                    pending.pos_changed
+                        && (pending.pos - pending.last_pos).length_squared()
+                            >= PLAYER_MOVE_URGENT_DIST_SQ
+                });
+            if should_take { slot.take() } else { None }
+        };
+
+        if meta_dirty {
             let version = CURRENT_MC_VERSION;
             if let Some(buf) = entity.synched_data.pack_dirty_for_version(&version) {
                 let packet = CSetEntityMetadata::new(self.entity_id.into(), buf);
@@ -634,6 +660,7 @@ impl TrackedEntity {
                     *slot = Some(pending);
                 }
             } else {
+                self.last_player_move_flush_tick.store(world_age, Relaxed);
                 let delta_blocks = pending.pos - pending.last_pos;
                 let relative = match (
                     i16::try_from(q_dx),

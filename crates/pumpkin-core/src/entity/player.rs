@@ -3844,7 +3844,7 @@ impl Player {
         {
             let watched = self.watched_section.load();
             while let Ok((pos, _)) = listener.try_recv() {
-                if watched.is_within_distance(pos.x, pos.y) {
+                if watched.is_within_distance(pos.x, pos.y) && !sender.is_chunk_ready(&pos) {
                     sender.enqueue_chunk(pos);
                 }
             }
