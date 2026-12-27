@@ -119,6 +119,8 @@ pub struct LocalMobCapCalculator {
     players_near_chunk: DashMap<Vector2<i32>, Arc<[i32]>>,
     active_players: Option<Arc<[ActiveSpawnPlayer]>>,
     player_cells: Option<Arc<FxHashMap<Vector2<i32>, Vec<usize>>>>,
+    dedup_positions: Option<Arc<[Vector3<f64>]>>,
+    dedup_pos_cells: Option<Arc<FxHashMap<Vector2<i32>, Vec<usize>>>>,
 }
 
 impl Clone for LocalMobCapCalculator {
@@ -136,6 +138,8 @@ impl Clone for LocalMobCapCalculator {
             players_near_chunk,
             active_players: self.active_players.clone(),
             player_cells: self.player_cells.clone(),
+            dedup_positions: self.dedup_positions.clone(),
+            dedup_pos_cells: self.dedup_pos_cells.clone(),
         }
     }
 }
@@ -147,6 +151,8 @@ impl Default for LocalMobCapCalculator {
             players_near_chunk: DashMap::new(),
             active_players: None,
             player_cells: None,
+            dedup_positions: None,
+            dedup_pos_cells: None,
         }
     }
 }
@@ -164,28 +170,47 @@ impl LocalMobCapCalculator {
         let players = world.players.load();
         let mut active = Vec::with_capacity(players.len());
         let mut cells: FxHashMap<Vector2<i32>, Vec<usize>> = FxHashMap::default();
+        let mut seen_blocks: FxHashSet<(i32, i32, i32)> = FxHashSet::default();
+        let mut dedup_positions: Vec<Vector3<f64>> = Vec::new();
+        let mut dedup_pos_cells: FxHashMap<Vector2<i32>, Vec<usize>> = FxHashMap::default();
         for player in players.iter() {
             if player.gamemode.load() == GameMode::Spectator {
                 continue;
             }
             let entity = player.get_entity();
             let chunk_pos = entity.chunk_pos.load();
+            let pos = entity.pos.load();
             let idx = active.len();
             active.push(ActiveSpawnPlayer {
                 entity_id: player.entity_id(),
                 chunk_pos,
-                pos: entity.pos.load(),
+                pos,
             });
             cells
                 .entry(Vector2::new(chunk_pos.x >> 3, chunk_pos.y >> 3))
                 .or_default()
                 .push(idx);
+            let block_key = (
+                pos.x.floor() as i32,
+                pos.y.floor() as i32,
+                pos.z.floor() as i32,
+            );
+            if seen_blocks.insert(block_key) {
+                let dedup_idx = dedup_positions.len();
+                dedup_positions.push(pos);
+                dedup_pos_cells
+                    .entry(Vector2::new(block_key.0 >> 7, block_key.2 >> 7))
+                    .or_default()
+                    .push(dedup_idx);
+            }
         }
         Self {
             player_mob_counts: DashMap::new(),
             players_near_chunk: DashMap::new(),
             active_players: Some(active.into()),
             player_cells: Some(Arc::new(cells)),
+            dedup_positions: Some(dedup_positions.into()),
+            dedup_pos_cells: Some(Arc::new(dedup_pos_cells)),
         }
     }
 
@@ -199,6 +224,37 @@ impl LocalMobCapCalculator {
         const LOCAL_RADIUS_SQ: f64 = 128.0 * 128.0;
         let mut min_dst_sq = f64::MAX;
         let mut found = false;
+        if let (Some(dedup_positions), Some(dedup_pos_cells)) =
+            (&self.dedup_positions, &self.dedup_pos_cells)
+        {
+            let cx = (x.floor() as i32) >> 7;
+            let cz = (z.floor() as i32) >> 7;
+            for dx_cell in -1..=1 {
+                for dz_cell in -1..=1 {
+                    if let Some(indices) =
+                        dedup_pos_cells.get(&Vector2::new(cx + dx_cell, cz + dz_cell))
+                    {
+                        for &idx in indices {
+                            if let Some(p) = dedup_positions.get(idx) {
+                                let dx = x - p.x;
+                                let dy = y - p.y;
+                                let dz = z - p.z;
+                                let dist_sq = dx * dx + dy * dy + dz * dz;
+                                // Callers immediately reject candidates within 24 blocks.
+                                if dist_sq <= 576.0 {
+                                    return Some(dist_sq);
+                                }
+                                if dist_sq < min_dst_sq {
+                                    min_dst_sq = dist_sq;
+                                    found = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return (found && min_dst_sq <= LOCAL_RADIUS_SQ).then_some(min_dst_sq);
+        }
         if let Some(active_players) = &self.active_players {
             if let Some(player_cells) = &self.player_cells {
                 let cx = (x.floor() as i32 >> 4) >> 3;
@@ -900,7 +956,7 @@ pub fn spawn_mobs_for_chunk_generation(
                     }) {
                         group_data = finalize_spawn(&entity, world, reason, group_data);
                         entity.init_data_tracker();
-                        world.spawn_entity_non_save(entity);
+                        world.enqueue_async_spawn_non_save(entity);
                         success = true;
                     }
                 }

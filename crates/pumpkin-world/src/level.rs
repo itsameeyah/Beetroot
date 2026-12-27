@@ -833,7 +833,7 @@ impl Level {
         active_chunks: &FxHashSet<Vector2<i32>>,
         random_tick_speed: i64,
     ) {
-        const PARALLEL_THRESHOLD: usize = 128;
+        const PARALLEL_THRESHOLD: usize = 512;
         const BATCH_SIZE: usize = 256;
 
         let samples_per_section = random_tick_speed.max(0);
@@ -1111,15 +1111,20 @@ impl Level {
 
         // if the difference is too big, we can shrink the loaded chunks
         // (1024 chunks is the equivalent to a 32x32 chunks area)
-        if self.chunk_watchers.capacity() - self.chunk_watchers.len() >= 4096 {
+        let should_shrink =
+            |len: usize, cap: usize| cap > 0 && (len == 0 || cap > len.saturating_mul(4).max(16_384));
+        if should_shrink(self.chunk_watchers.len(), self.chunk_watchers.capacity()) {
             self.chunk_watchers.shrink_to_fit();
         }
 
-        if self.loaded_chunks.capacity() - self.loaded_chunks.len() >= 4096 {
+        if should_shrink(self.loaded_chunks.len(), self.loaded_chunks.capacity()) {
             self.loaded_chunks.shrink_to_fit();
         }
 
-        if self.loaded_entity_chunks.capacity() - self.loaded_entity_chunks.len() >= 4096 {
+        if should_shrink(
+            self.loaded_entity_chunks.len(),
+            self.loaded_entity_chunks.capacity(),
+        ) {
             self.loaded_entity_chunks.shrink_to_fit();
         }
         entity_chunks_to_remove

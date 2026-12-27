@@ -52,14 +52,31 @@ impl Player {
 
     /// Vanilla `ServerGamePacketListenerImpl.handlePlayerInput`
     pub fn apply_client_input(&self, server: &Arc<Server>, input: i8) {
-        let Some(player) = self.world().get_player_by_uuid(self.gameprofile.id) else {
-            return;
+        self.apply_client_input_inner(None, server, input);
+    }
+
+    /// Context-passing variant of [`Self::apply_client_input`] that skips UUID lookup.
+    pub fn apply_client_input_for(&self, player: &Arc<Self>, server: &Arc<Server>, input: i8) {
+        self.apply_client_input_inner(Some(player), server, input);
+    }
+
+    fn apply_client_input_inner(&self, player: Option<&Arc<Self>>, server: &Arc<Server>, input: i8) {
+        let resolved_player = if server.plugin_manager.has_handlers::<PlayerInputEvent>() {
+            let Some(p) = player
+                .cloned()
+                .or_else(|| self.world().get_player_by_uuid(self.gameprofile.id))
+            else {
+                return;
+            };
+            let mut input_event = PlayerInputEvent::new(p.clone(), format!("{input:b}"));
+            input_event = server.plugin_manager.fire_blocking(server, input_event);
+            if input_event.cancelled {
+                return;
+            }
+            Some(p)
+        } else {
+            None
         };
-        let mut input_event = PlayerInputEvent::new(player.clone(), format!("{input:b}"));
-        input_event = server.plugin_manager.fire_blocking(server, input_event);
-        if input_event.cancelled {
-            return;
-        }
 
         self.last_input.store(input, Ordering::Relaxed);
 
@@ -74,16 +91,32 @@ impl Player {
 
         let entity = self.get_entity();
         if entity.is_sneaking() != sneak {
-            send_cancellable_blocking! {{
-                server;
-                PlayerToggleSneakEvent::new(player, sneak);
-                'after: {
-                    entity.set_sneaking(event.is_sneaking);
-                    if event.is_sneaking {
-                        dismount_if_riding(entity);
+            if server
+                .plugin_manager
+                .has_handlers::<PlayerToggleSneakEvent>()
+            {
+                let Some(p) = resolved_player
+                    .or_else(|| player.cloned())
+                    .or_else(|| self.world().get_player_by_uuid(self.gameprofile.id))
+                else {
+                    return;
+                };
+                send_cancellable_blocking! {{
+                    server;
+                    PlayerToggleSneakEvent::new(p, sneak);
+                    'after: {
+                        entity.set_sneaking(event.is_sneaking);
+                        if event.is_sneaking {
+                            dismount_if_riding(entity);
+                        }
                     }
+                }}
+            } else {
+                entity.set_sneaking(sneak);
+                if sneak {
+                    dismount_if_riding(entity);
                 }
-            }}
+            }
         } else if sneak {
             dismount_if_riding(entity);
         }
@@ -91,15 +124,40 @@ impl Player {
 
     /// Vanilla `ServerboundPlayerCommandPacket` start/stop sprinting
     pub fn apply_sprint_input(&self, server: &Arc<Server>, sprinting: bool) {
+        self.apply_sprint_input_inner(None, server, sprinting);
+    }
+
+    /// Context-passing variant of [`Self::apply_sprint_input`] that skips UUID lookup.
+    pub fn apply_sprint_input_for(&self, player: &Arc<Self>, server: &Arc<Server>, sprinting: bool) {
+        self.apply_sprint_input_inner(Some(player), server, sprinting);
+    }
+
+    fn apply_sprint_input_inner(
+        &self,
+        player: Option<&Arc<Self>>,
+        server: &Arc<Server>,
+        sprinting: bool,
+    ) {
         if self.get_entity().is_sprinting() == sprinting {
             return;
         }
-        let Some(player) = self.world().get_player_by_uuid(self.gameprofile.id) else {
+        if !server
+            .plugin_manager
+            .has_handlers::<PlayerToggleSprintEvent>()
+        {
+            self.set_sprinting(sprinting);
+            self.update_player_pose();
+            return;
+        }
+        let Some(p) = player
+            .cloned()
+            .or_else(|| self.world().get_player_by_uuid(self.gameprofile.id))
+        else {
             return;
         };
         send_cancellable_blocking! {{
             server;
-            PlayerToggleSprintEvent::new(player, sprinting);
+            PlayerToggleSprintEvent::new(p, sprinting);
             'after: {
                 self.set_sprinting(event.is_sprinting);
                 self.update_player_pose();
@@ -109,6 +167,20 @@ impl Player {
 
     /// Vanilla `ServerboundPlayerAbilitiesPacket` flying bit
     pub fn apply_flight_input(&self, server: &Arc<Server>, flying: bool) {
+        self.apply_flight_input_inner(None, server, flying);
+    }
+
+    /// Context-passing variant of [`Self::apply_flight_input`] that skips UUID lookup.
+    pub fn apply_flight_input_for(&self, player: &Arc<Self>, server: &Arc<Server>, flying: bool) {
+        self.apply_flight_input_inner(Some(player), server, flying);
+    }
+
+    fn apply_flight_input_inner(
+        &self,
+        player: Option<&Arc<Self>>,
+        server: &Arc<Server>,
+        flying: bool,
+    ) {
         let (is_flying, allow_flying) = {
             let abilities = self
                 .abilities
@@ -120,12 +192,29 @@ impl Player {
         if is_flying == new_flying {
             return;
         }
-        let Some(player) = self.world().get_player_by_uuid(self.gameprofile.id) else {
+        if !server
+            .plugin_manager
+            .has_handlers::<PlayerToggleFlightEvent>()
+        {
+            if new_flying {
+                self.living_entity.entity.fall_distance.store(0.0);
+            }
+            self.abilities
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .flying = new_flying;
+            self.send_abilities_update();
+            return;
+        }
+        let Some(p) = player
+            .cloned()
+            .or_else(|| self.world().get_player_by_uuid(self.gameprofile.id))
+        else {
             return;
         };
         send_cancellable_blocking! {{
             server;
-            PlayerToggleFlightEvent::new(player, new_flying);
+            PlayerToggleFlightEvent::new(p, new_flying);
             'after: {
                 if event.is_flying {
                     self.living_entity.entity.fall_distance.store(0.0);
@@ -173,9 +262,28 @@ impl Player {
 
     /// Vanilla `handlePlayerPositionChange`. Does not write `Entity.velocity`; that stays server
     /// owned (`deltaMovement`). Client motion this tick is `Entity.movement`.
-    #[allow(clippy::too_many_lines)]
     pub fn apply_client_move(
         &self,
+        server: &Arc<Server>,
+        requested: ClientMove,
+    ) -> ClientMoveOutcome {
+        self.apply_client_move_inner(None, server, requested)
+    }
+
+    /// Context-passing variant of [`Self::apply_client_move`] that skips UUID lookup.
+    pub fn apply_client_move_for(
+        &self,
+        player: &Arc<Self>,
+        server: &Arc<Server>,
+        requested: ClientMove,
+    ) -> ClientMoveOutcome {
+        self.apply_client_move_inner(Some(player), server, requested)
+    }
+
+    #[expect(clippy::too_many_lines)]
+    fn apply_client_move_inner(
+        &self,
+        player: Option<&Arc<Self>>,
         server: &Arc<Server>,
         requested: ClientMove,
     ) -> ClientMoveOutcome {
@@ -228,8 +336,10 @@ impl Player {
             self.apply_and_broadcast_look(requested);
             entity.movement.store(Vector3::default());
             // Vanilla `handlePlayerPositionChange` also calls `getChunkSource().move` for a passenger.
-            if let Some(player) = self.world().get_player_by_uuid(self.gameprofile.id) {
-                chunker::update_position(&player);
+            if let Some(p) = player {
+                chunker::update_position(p);
+            } else if let Some(p) = self.world().get_player_by_uuid(self.gameprofile.id) {
+                chunker::update_position(&p);
             }
             return ClientMoveOutcome::Applied;
         }
@@ -246,13 +356,16 @@ impl Player {
             && pos != last_pos
             && server.plugin_manager.has_player_move_handlers()
         {
-            let Some(player) = self.world().get_player_by_uuid(self.gameprofile.id) else {
+            let Some(p) = player
+                .cloned()
+                .or_else(|| self.world().get_player_by_uuid(self.gameprofile.id))
+            else {
                 return ClientMoveOutcome::Ignored;
             };
             let mut cancelled = false;
             send_cancellable_blocking! {{
                 server;
-                PlayerMoveEvent::new(player, last_pos, pos);
+                PlayerMoveEvent::new(p, last_pos, pos);
                 'after: {
                     target = Some(event.to);
                 }
@@ -366,10 +479,12 @@ impl Player {
                 entity.chunk_pos.load(),
                 view_distance,
             );
-            if self.watched_section.load() != expected_section
-                && let Some(player) = self.world().get_player_by_uuid(self.gameprofile.id)
-            {
-                chunker::update_position(&player);
+            if self.watched_section.load() != expected_section {
+                if let Some(p) = player {
+                    chunker::update_position(p);
+                } else if let Some(p) = self.world().get_player_by_uuid(self.gameprofile.id) {
+                    chunker::update_position(&p);
+                }
             }
         }
         if delta.length_squared() > 1.0E-5 {

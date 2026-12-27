@@ -290,6 +290,23 @@ struct PendingPortalTeleport {
     transition: portal::PortalDestination,
 }
 
+enum PendingAsyncSpawn {
+    Silent {
+        entity: Arc<dyn EntityBase>,
+        is_restored_raider: bool,
+    },
+    NonSave(Arc<dyn EntityBase>),
+    Saved(Arc<dyn EntityBase>),
+}
+
+struct WorldTickGuard<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for WorldTickGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// Pumpkin's own world data, empty when missing or unreadable.
 fn read_custom_data(level: &Level) -> NbtCompound {
     let path = level
@@ -397,6 +414,8 @@ pub struct World {
     /// still waiting is not queued twice.
     synced_block_event_queue: std::sync::Mutex<RingSet<BlockEvent, FxBuildHasher>>,
     handling_tick: std::sync::atomic::AtomicBool,
+    in_world_tick: std::sync::atomic::AtomicBool,
+    pending_async_spawns: crossbeam::queue::SegQueue<PendingAsyncSpawn>,
     /// Block ticks of the running tick, for `will_block_tick_this_tick`.
     block_ticks_this_tick: std::sync::Mutex<BlockTicksThisTick>,
     /// A map of unsent block changes, keyed by block position.
@@ -629,6 +648,8 @@ impl World {
             min_y: i32::from(generation_settings.shape.min_y),
             synced_block_event_queue: std::sync::Mutex::new(RingSet::default()),
             handling_tick: std::sync::atomic::AtomicBool::new(false),
+            in_world_tick: std::sync::atomic::AtomicBool::new(false),
+            pending_async_spawns: crossbeam::queue::SegQueue::new(),
             block_ticks_this_tick: std::sync::Mutex::default(),
             unsent_block_changes: std::sync::Mutex::new(FxHashMap::default()),
             block_change_buffer: std::sync::Mutex::new(Vec::new()),
@@ -1701,6 +1722,10 @@ impl World {
     pub fn tick(self: &Arc<Self>, server: &Arc<Server>) {
         let start = std::time::Instant::now();
 
+        self.drain_pending_async_spawns();
+        self.in_world_tick.store(true, Ordering::Release);
+        let _in_world_tick_guard = WorldTickGuard(&self.in_world_tick);
+
         self.flush_block_updates();
         // Scan newly loaded chunks for POIs before the packets, so `/locate poi` finds them.
         self.process_poi_chunks();
@@ -1774,13 +1799,13 @@ impl World {
         crate::net::chunk_sender::ChunkSender::encode_unique_batch_misses(
             &prepared_batches,
             self,
-            128,
+            512,
         );
         players
             .par_iter()
             .zip(prepared_batches)
             .for_each(|(player, batch)| {
-                player.tick_with_prepared_batch(server, batch);
+                player.tick_with_prepared_batch(player, server, batch);
             });
         let player_tick_elapsed = t_players.elapsed();
         self.refresh_spatial_players();
@@ -2758,7 +2783,7 @@ impl World {
             Vec::new()
         };
 
-        if active_chunks.len() >= 256 {
+        if active_chunks.len() >= 512 {
             let active_list: Vec<Vector2<i32>> = active_chunks.iter().copied().collect();
             let batches: Vec<_> = active_list
                 .par_chunks(256)
@@ -4638,7 +4663,7 @@ impl World {
         }
 
         let entity_nbts = std::mem::take(&mut *data);
-        let mut entities = Vec::new();
+        let mut staged = Vec::new();
         for entity_nbt in &entity_nbts {
             let Some(root) = load_entity_from_nbt(entity_nbt, Vector3::default(), self) else {
                 continue;
@@ -4654,22 +4679,32 @@ impl World {
                     .get_mob()
                     .and_then(|mob| mob.as_raider())
                     .is_some_and(|raider| raider.get_raider_data().raid_id.load().is_some());
-                if is_restored_raider {
-                    let _raids_tick = self
-                        .raids_tick_lock
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if self.add_entity_silent(entity.clone()) {
-                        if let Some(raider) = entity.get_mob().and_then(|mob| mob.as_raider()) {
-                            raider.register_restored_raid_membership();
-                        }
-                        entities.push(entity);
-                    }
-                } else if self.add_entity_silent(entity.clone()) {
-                    entities.push(entity);
-                }
+                staged.push((entity, is_restored_raider));
             }
         }
+        let entities = if staged.is_empty() {
+            Vec::new()
+        } else if self.in_world_tick.load(Ordering::Acquire) {
+            let queued: Vec<Arc<dyn EntityBase>> =
+                staged.iter().map(|(entity, _)| entity.clone()).collect();
+            for (entity, is_restored_raider) in staged {
+                self.pending_async_spawns.push(PendingAsyncSpawn::Silent {
+                    entity,
+                    is_restored_raider,
+                });
+            }
+            queued
+        } else {
+            self.add_entities_batch(
+                staged
+                    .into_iter()
+                    .map(|(entity, is_restored_raider)| PendingAsyncSpawn::Silent {
+                        entity,
+                        is_restored_raider,
+                    })
+                    .collect(),
+            )
+        };
         chunk.live.store(true, Ordering::Release);
         self.level
             .queue_entity_tick_update(Vector2::new(chunk.x, chunk.z));
@@ -5097,6 +5132,150 @@ impl World {
         })
     }
 
+    pub fn enqueue_async_spawn_non_save(&self, entity: Arc<dyn EntityBase>) {
+        self.pending_async_spawns
+            .push(PendingAsyncSpawn::NonSave(entity));
+    }
+
+    fn drain_pending_async_spawns(self: &Arc<Self>) {
+        if self.pending_async_spawns.is_empty() {
+            return;
+        }
+        let mut batch = Vec::new();
+        while let Some(item) = self.pending_async_spawns.pop() {
+            match item {
+                PendingAsyncSpawn::Saved(entity) => {
+                    let mut event =
+                        crate::plugin::api::events::entity::entity_spawn::EntitySpawnEvent::new(
+                            entity.get_entity().entity_id,
+                            entity.get_entity().entity_type.id.to_string(),
+                            entity.get_entity().pos.load(),
+                            self.clone(),
+                        );
+                    if let Some(server) = self.server.upgrade() {
+                        event = server.plugin_manager.fire_blocking(&server, event);
+                    }
+                    if event.cancelled {
+                        continue;
+                    }
+                    entity.init_data_tracker();
+                    batch.push(PendingAsyncSpawn::Saved(entity));
+                }
+                other => batch.push(other),
+            }
+        }
+        if !batch.is_empty() {
+            self.add_entities_batch(batch);
+        }
+    }
+
+    fn drain_pending_non_event_spawns(&self) {
+        if self.pending_async_spawns.is_empty() {
+            return;
+        }
+        let mut batch = Vec::new();
+        let mut deferred_saved = Vec::new();
+        while let Some(item) = self.pending_async_spawns.pop() {
+            match item {
+                PendingAsyncSpawn::Saved(entity) => deferred_saved.push(entity),
+                other => batch.push(other),
+            }
+        }
+        for entity in deferred_saved {
+            self.pending_async_spawns
+                .push(PendingAsyncSpawn::Saved(entity));
+        }
+        if !batch.is_empty() {
+            self.add_entities_batch(batch);
+        }
+    }
+
+    fn add_entities_batch(&self, batch: Vec<PendingAsyncSpawn>) -> Vec<Arc<dyn EntityBase>> {
+        if batch.is_empty() {
+            return Vec::new();
+        }
+        let has_restored_raider = batch.iter().any(|item| {
+            matches!(
+                item,
+                PendingAsyncSpawn::Silent {
+                    is_restored_raider: true,
+                    ..
+                }
+            )
+        });
+        let raids_tick = has_restored_raider.then(|| {
+            self.raids_tick_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
+
+        let mut seen_uuids = FxHashSet::default();
+        let mut pending_guards = Vec::with_capacity(batch.len());
+        let mut accepted: Vec<(Arc<dyn EntityBase>, bool)> = Vec::with_capacity(batch.len());
+
+        for item in batch {
+            let (entity, is_restored_raider) = match item {
+                PendingAsyncSpawn::Silent {
+                    entity,
+                    is_restored_raider,
+                } => (entity, is_restored_raider),
+                PendingAsyncSpawn::NonSave(entity) | PendingAsyncSpawn::Saved(entity) => {
+                    (entity, false)
+                }
+            };
+            let base_entity = entity.get_entity();
+            if base_entity.removed.load(Ordering::Acquire) {
+                continue;
+            }
+            let uuid = base_entity.entity_uuid;
+            if !seen_uuids.insert(uuid) {
+                continue;
+            }
+            let Some(pending_guard) = self.entity_index.try_claim_entity_uuid(uuid, || {
+                let entities = self.entities.load();
+                let players = self.players.load();
+                self.entity_index.contains_uuid(&entities, &players, uuid)
+            }) else {
+                continue;
+            };
+            pending_guards.push(pending_guard);
+            accepted.push((entity, is_restored_raider));
+        }
+
+        if accepted.is_empty() {
+            return Vec::new();
+        }
+
+        let spawn_state = self.spawn_state.load();
+        for (entity, _) in &accepted {
+            spawn_state.add_entity(self, entity.as_ref());
+            self.entity_tracker.add_entity(entity, self);
+        }
+        self.entities.rcu(|current_entities| {
+            let mut new_entities = Vec::with_capacity(current_entities.len() + accepted.len());
+            new_entities.extend(current_entities.iter().cloned());
+            new_entities.extend(accepted.iter().map(|(entity, _)| entity.clone()));
+            new_entities
+        });
+        for (entity, is_restored_raider) in &accepted {
+            if *is_restored_raider
+                && let Some(raider) = entity.get_mob().and_then(|mob| mob.as_raider())
+            {
+                raider.register_restored_raid_membership();
+            }
+        }
+        drop(pending_guards);
+        drop(raids_tick);
+
+        let mut added = Vec::with_capacity(accepted.len());
+        for (entity, _) in accepted {
+            self.record_tick_spawn(entity.get_entity().entity_id);
+            self.add_pending_riders(&entity);
+            added.push(entity);
+        }
+        added
+    }
+
     #[expect(clippy::needless_pass_by_value)]
     pub fn spawn_entity_non_save(&self, entity: Arc<dyn EntityBase>) {
         let _base_entity = entity.get_entity();
@@ -5265,15 +5444,13 @@ impl World {
         let Some(pending_guard) =
             self.entity_index
                 .try_claim_entity_uuid(base_entity.entity_uuid, || {
-                    self.entities
-                        .load()
-                        .iter()
-                        .any(|e| e.get_entity().entity_uuid == base_entity.entity_uuid)
-                        || self
-                            .players
-                            .load()
-                            .iter()
-                            .any(|p| p.get_entity().entity_uuid == base_entity.entity_uuid)
+                    let entities = self.entities.load();
+                    let players = self.players.load();
+                    self.entity_index.contains_uuid(
+                        &entities,
+                        &players,
+                        base_entity.entity_uuid,
+                    )
                 })
         else {
             return false;
@@ -5396,6 +5573,7 @@ impl World {
     ) {
         // A snapshot must see the entities either in the registry or in the chunk records.
         let save_guard = self.dimension_data_save_lock.lock().await;
+        self.drain_pending_non_event_spawns();
         let active = self
             .active_chunks
             .read()
@@ -7531,7 +7709,12 @@ impl World {
                     mob.mob_set_variant_name(variant);
                 }
             }
-            self.spawn_entity(entity);
+            if self.in_world_tick.load(Ordering::Acquire) {
+                self.pending_async_spawns
+                    .push(PendingAsyncSpawn::Saved(entity));
+            } else {
+                self.spawn_entity(entity);
+            }
         }
     }
 
@@ -7740,6 +7923,7 @@ impl World {
     }
 
     pub async fn save(&self) -> Result<(), String> {
+        self.drain_pending_non_event_spawns();
         self.save_forced_chunks().await;
         let result = self.save_dimension_data(true).await;
 

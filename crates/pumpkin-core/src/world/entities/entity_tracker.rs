@@ -1630,11 +1630,51 @@ impl TrackedEntity {
         self.remove_player(player);
     }
 
-    pub fn update_players(&self, players: &[Arc<Player>], _world: &World) {
+    pub fn update_players(&self, players: &[Arc<Player>], world: &World) {
         if players.is_empty() {
             return;
         }
         let entity_chunk = self.entity.get_entity().chunk_pos.load();
+        if players.len() >= 32 {
+            let entity_pos = self.entity.get_entity().pos.load();
+            let effective_range = self.get_effective_range();
+            let search_chunks = (effective_range.max(1) as i32).saturating_add(2);
+            let mut visited_viewers: Option<FxHashSet<Uuid>> = None;
+            if self.has_viewers() {
+                let existing_viewers: Vec<Arc<Player>> = self
+                    .seen_by
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .map
+                    .values()
+                    .map(|viewer| viewer.player.clone())
+                    .collect();
+                if !existing_viewers.is_empty() {
+                    let mut visited =
+                        FxHashSet::with_capacity_and_hasher(existing_viewers.len(), FxBuildHasher);
+                    for player in &existing_viewers {
+                        visited.insert(player.gameprofile.id);
+                        self.update_single_player(
+                            player,
+                            entity_chunk,
+                            entity_pos,
+                            effective_range,
+                        );
+                    }
+                    visited_viewers = Some(visited);
+                }
+            }
+            world.for_each_player_in_chunk_radius(entity_chunk, search_chunks, |player| {
+                if visited_viewers
+                    .as_ref()
+                    .is_some_and(|visited| visited.contains(&player.gameprofile.id))
+                {
+                    return;
+                }
+                self.update_single_player(player, entity_chunk, entity_pos, effective_range);
+            });
+            return;
+        }
         let mut lazy_state: Option<(Vector3<f64>, u32)> = None;
         for player in players {
             let player_entity = player.get_entity();
@@ -1668,6 +1708,39 @@ impl TrackedEntity {
                 None,
             );
         }
+    }
+
+    fn update_single_player(
+        &self,
+        player: &Arc<Player>,
+        entity_chunk: Vector2<i32>,
+        entity_pos: Vector3<f64>,
+        effective_range: u32,
+    ) {
+        let player_entity = player.get_entity();
+        if player_entity.entity_id == self.entity_id {
+            return;
+        }
+        if !player
+            .watched_section
+            .load()
+            .is_within_distance(entity_chunk.x, entity_chunk.y)
+        {
+            self.remove_player(player);
+            return;
+        }
+        let player_pos = player_entity.pos.load();
+        let player_vd = get_view_distance(player).get() as i32;
+        self.update_player_in_view(
+            player,
+            player_pos,
+            player_vd,
+            entity_chunk,
+            entity_pos,
+            effective_range,
+            true,
+            None,
+        );
     }
 
     fn update_players_from_snapshots(
@@ -3094,23 +3167,49 @@ impl EntityTracker {
     pub fn update_player_chunks(
         &self,
         player: &Arc<Player>,
-        world: &World,
+        _world: &World,
         chunks: &[Vector2<i32>],
     ) {
         if chunks.is_empty() {
             return;
         }
-        self.ensure_player_slot(player);
+        let ready_set = {
+            let sender = player
+                .chunk_sender
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut ready = FxHashSet::with_capacity_and_hasher(chunks.len(), FxBuildHasher);
+            for &chunk in chunks {
+                if sender.is_chunk_ready(&chunk) {
+                    ready.insert(chunk);
+                }
+            }
+            ready
+        };
+        if ready_set.is_empty() {
+            return;
+        }
+        self.update_player_chunks_with_ready_set(player, &ready_set);
+    }
+
+    /// Zero-lock variant for callers whose `chunks` were just marked ready on
+    /// `player.chunk_sender`.
+    pub fn update_player_ready_chunks(&self, player: &Arc<Player>, chunks: &[Vector2<i32>]) {
+        if chunks.is_empty() {
+            return;
+        }
+        let ready_set: FxHashSet<Vector2<i32>> = chunks.iter().copied().collect();
+        self.update_player_chunks_with_ready_set(player, &ready_set);
+    }
+
+    fn update_player_chunks_with_ready_set(
+        &self,
+        player: &Arc<Player>,
+        ready_set: &FxHashSet<Vector2<i32>>,
+    ) {
         let entity_id = player.get_entity().entity_id;
         let mut to_update = Vec::new();
-        let mut seen_chunks = (chunks.len() > 1)
-            .then(|| FxHashSet::with_capacity_and_hasher(chunks.len(), FxBuildHasher));
-        for &chunk in chunks {
-            if let Some(seen) = seen_chunks.as_mut()
-                && !seen.insert(chunk)
-            {
-                continue;
-            }
+        for &chunk in ready_set {
             let Some(ids) = self.chunk_entities.get(&chunk) else {
                 continue;
             };
@@ -3122,8 +3221,32 @@ impl EntityTracker {
                 }
             }
         }
+        if to_update.is_empty() {
+            return;
+        }
+        self.ensure_player_slot(player);
+        let player_pos = player.get_entity().pos.load();
+        let player_vd = get_view_distance(player).get() as i32;
+        let watched = player.watched_section.load();
         for tracked in to_update {
-            tracked.update_player(player, world);
+            let entity_chunk = tracked.entity.get_entity().chunk_pos.load();
+            if !watched.is_within_distance(entity_chunk.x, entity_chunk.y) {
+                tracked.remove_player(player);
+                continue;
+            }
+            let entity_pos = tracked.entity.get_entity().pos.load();
+            let effective_range = tracked.get_effective_range();
+            let known_ready = ready_set.contains(&entity_chunk).then_some(ready_set);
+            tracked.update_player_in_view(
+                player,
+                player_pos,
+                player_vd,
+                entity_chunk,
+                entity_pos,
+                effective_range,
+                true,
+                known_ready,
+            );
         }
     }
 

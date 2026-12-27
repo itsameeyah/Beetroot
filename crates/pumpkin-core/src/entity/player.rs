@@ -1490,20 +1490,18 @@ impl Player {
         }
     }
 
-    /// Pairs tracked entities in chunks that were just queued for a player.
-    fn pair_entities_in_chunks(
-        &self,
+    /// Pairs tracked entities in chunks whose packet was just marked ready for `player`.
+    fn pair_entities_in_chunks_for(
+        player: &Arc<Self>,
         world: &crate::world::World,
         chunks: &[pumpkin_util::math::vector2::Vector2<i32>],
     ) {
         if chunks.is_empty() {
             return;
         }
-        if let Some(player) = world.get_player_by_uuid(self.gameprofile.id) {
-            world
-                .entity_tracker
-                .update_player_chunks(&player, world, chunks);
-        }
+        world
+            .entity_tracker
+            .update_player_ready_chunks(player, chunks);
     }
 
     fn settle_chunk_delivery(
@@ -1520,7 +1518,7 @@ impl Player {
         let mut ready = sender.fail_delivery(dropped);
         ready.extend(sender.mark_delivered(deliveries));
         drop(sender);
-        player.pair_entities_in_chunks(world, &ready);
+        Self::pair_entities_in_chunks_for(&player, world, &ready);
         Some(player)
     }
 
@@ -3685,13 +3683,24 @@ impl Player {
 
     pub fn tick(&self, server: &Server) {
         let world = self.world();
+        let player = world.get_player_by_uuid(self.gameprofile.id);
         let prepared_batch = self.prepare_chunk_batch_for_tick(&world, server);
-        self.tick_with_prepared_batch(server, prepared_batch);
+        self.tick_with_prepared_batch_inner(player.as_ref(), server, prepared_batch);
+    }
+
+    pub fn tick_with_prepared_batch(
+        &self,
+        player: &Arc<Self>,
+        server: &Server,
+        prepared_batch: Option<crate::net::chunk_sender::PreparedBatch>,
+    ) {
+        self.tick_with_prepared_batch_inner(Some(player), server, prepared_batch);
     }
 
     #[expect(clippy::too_many_lines)]
-    pub fn tick_with_prepared_batch(
+    fn tick_with_prepared_batch_inner(
         &self,
+        player: Option<&Arc<Self>>,
         server: &Server,
         prepared_batch: Option<crate::net::chunk_sender::PreparedBatch>,
     ) {
@@ -3837,7 +3846,10 @@ impl Player {
                     let player_pos = self.living_entity.entity.pos.load();
                     if player_pos != target_pos {
                         self.living_entity.entity.set_pos(target_pos);
-                        if let Some(p) = self.world().get_player_by_uuid(self.gameprofile.id) {
+                        if let Some(p) = player {
+                            crate::world::chunker::update_position(p);
+                        } else if let Some(p) = self.world().get_player_by_uuid(self.gameprofile.id)
+                        {
                             crate::world::chunker::update_position(&p);
                         }
                     }
@@ -3857,7 +3869,9 @@ impl Player {
                 .is_ok_and(|screen_handler| !screen_handler.can_use(self));
 
             if is_invalid {
-                if let Some(p) = self.world().get_player_by_uuid(self.gameprofile.id) {
+                if let Some(p) = player {
+                    p.close_handled_screen();
+                } else if let Some(p) = self.world().get_player_by_uuid(self.gameprofile.id) {
                     p.close_handled_screen();
                 }
             } else if let Ok(mut screen_handler) = current_screen_handler.try_lock() {
@@ -3930,7 +3944,13 @@ impl Player {
                             )
                         },
                     );
-                    self.pair_entities_in_chunks(&world, &commit.sent);
+                    if !commit.sent.is_empty() {
+                        if let Some(p) = player {
+                            Self::pair_entities_in_chunks_for(p, &world, &commit.sent);
+                        } else if let Some(p) = world.get_player_by_uuid(self.gameprofile.id) {
+                            Self::pair_entities_in_chunks_for(&p, &world, &commit.sent);
+                        }
+                    }
                     if !commit.awaiting.is_empty() || commit.batch_end.is_some() {
                         // A `PacketSentEvent` handler can still cancel these on the writer.
                         let world = world.clone();

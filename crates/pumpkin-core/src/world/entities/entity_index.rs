@@ -14,9 +14,11 @@ type Registry = Vec<Arc<dyn EntityBase>>;
 type PlayerRegistry = Vec<Arc<Player>>;
 type Cell = [i32; 3];
 
-// Chunk-column cell size minimizes cell-boundary write-lock acquisitions during ticking
+// Chunk-column cell size minimizes entity cell-boundary write-lock acquisitions during ticking
 // and keeps 16-40 block spatial queries to compact cell ranges.
-const CELL_SIZE: f64 = 16.0;
+const ENTITY_CELL_SIZE: f64 = 16.0;
+// Smaller cells keep clustered players spread across buckets during push queries.
+const PLAYER_CELL_SIZE: f64 = 4.0;
 // This limits index allocation, not entity size or query coverage.
 const MAX_ENTITY_CELLS: u64 = 64;
 
@@ -27,7 +29,7 @@ struct CellRange {
 }
 
 impl CellRange {
-    fn of(area: &BoundingBox) -> Option<Self> {
+    fn of(area: &BoundingBox, cell_size: f64) -> Option<Self> {
         let min = [area.min.x, area.min.y, area.min.z];
         let max = [area.max.x, area.max.y, area.max.z];
         if min
@@ -38,8 +40,8 @@ impl CellRange {
             return None;
         }
         Some(Self {
-            min: min.map(|n| (n / CELL_SIZE).floor() as i32),
-            max: max.map(|n| (n / CELL_SIZE).floor() as i32),
+            min: min.map(|n| (n / cell_size).floor() as i32),
+            max: max.map(|n| (n / cell_size).floor() as i32),
         })
     }
 
@@ -176,7 +178,7 @@ impl Index {
     }
 
     fn entity_range(area: &BoundingBox) -> Option<CellRange> {
-        CellRange::of(area).filter(|range| range.count() <= MAX_ENTITY_CELLS)
+        CellRange::of(area, ENTITY_CELL_SIZE).filter(|range| range.count() <= MAX_ENTITY_CELLS)
     }
 
     fn insert(&mut self, slot: usize, range: Option<CellRange>) {
@@ -236,7 +238,7 @@ impl Index {
     ) {
         slots.clear();
         let matches = |slot: &usize| matches(self.types[*slot]);
-        let Some(range) = CellRange::of(area) else {
+        let Some(range) = CellRange::of(area, ENTITY_CELL_SIZE) else {
             slots.extend((0..self.types.len()).filter(matches));
             return;
         };
@@ -284,7 +286,7 @@ impl Index {
                     .get(slot)
                     .is_some_and(|entity| entity.get_entity().entity_id != self_id)
         };
-        if let Some(range) = CellRange::of(area) {
+        if let Some(range) = CellRange::of(area, ENTITY_CELL_SIZE) {
             if self.oversized.iter().copied().any(matches_slot) {
                 return true;
             }
@@ -347,11 +349,15 @@ impl PlayerIndex {
             self.uuids.entry(player.gameprofile.id).or_insert(slot);
             let bounds = entity.bounding_box.load();
             self.bounds.push(AtomicCell::new(bounds));
-            let range = Index::entity_range(&bounds);
+            let range = Self::player_range(&bounds);
             self.ranges.push(range);
             self.insert(slot, range);
         }
         self.registry = Arc::downgrade(registry);
+    }
+
+    fn player_range(area: &BoundingBox) -> Option<CellRange> {
+        CellRange::of(area, PLAYER_CELL_SIZE).filter(|range| range.count() <= MAX_ENTITY_CELLS)
     }
 
     fn insert(&mut self, slot: usize, range: Option<CellRange>) {
@@ -369,7 +375,7 @@ impl PlayerIndex {
             return;
         };
         self.bounds[slot].store(*area);
-        let next = Index::entity_range(area);
+        let next = Self::player_range(area);
         let previous = self.ranges[slot];
         if previous == next {
             return;
@@ -389,7 +395,7 @@ impl PlayerIndex {
 
     fn collect_candidates(&self, area: &BoundingBox, slots: &mut Vec<usize>) {
         slots.clear();
-        let Some(range) = CellRange::of(area) else {
+        let Some(range) = CellRange::of(area, PLAYER_CELL_SIZE) else {
             slots.extend(0..self.bounds.len());
             return;
         };
@@ -437,7 +443,7 @@ impl PlayerIndex {
                     .get(slot)
                     .is_some_and(|player| player.entity_id() != self_id)
         };
-        if let Some(range) = CellRange::of(area) {
+        if let Some(range) = CellRange::of(area, PLAYER_CELL_SIZE) {
             if self.oversized.iter().copied().any(matches_slot) {
                 return true;
             }
@@ -817,6 +823,18 @@ impl EntityIndex {
         slots.into_iter().map(move |slot| registry[slot].clone())
     }
 
+    /// Returns whether `uuid` is registered in either the entity or player registry in O(1).
+    #[must_use]
+    pub fn contains_uuid(
+        &self,
+        entities: &Arc<Registry>,
+        players: &Arc<PlayerRegistry>,
+        uuid: Uuid,
+    ) -> bool {
+        self.with_index(entities, |index| index.uuids.contains_key(&uuid))
+            || self.with_players(players, |index| index.uuids.contains_key(&uuid))
+    }
+
     pub fn by_id(&self, registry: &Arc<Registry>, id: i32) -> Option<Arc<dyn EntityBase>> {
         let slot = self.with_index(registry, |index| index.slots.get(&id).copied())?;
         Some(registry[slot].clone())
@@ -879,7 +897,7 @@ impl EntityIndex {
             .players
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let next = Index::entity_range(&area);
+        let next = PlayerIndex::player_range(&area);
         match index.slots.get(&entity_id) {
             None => {
                 bounds.store(area);
@@ -921,12 +939,12 @@ mod tests {
 
     #[test]
     fn cell_size_16_keeps_queries_compact_and_marks_huge_bounds_oversized() {
-        // A 40-block box around the origin spans at most 4x4x4 = 64 cells at CELL_SIZE = 16.0.
+        // A 40-block box around the origin spans at most 4x4x4 = 64 cells at ENTITY_CELL_SIZE = 16.0.
         let query = BoundingBox::new(
             Vector3::new(-20.0, 44.0, -20.0),
             Vector3::new(20.0, 84.0, 20.0),
         );
-        let range = CellRange::of(&query);
+        let range = CellRange::of(&query, ENTITY_CELL_SIZE);
         assert!(range.is_some_and(|r| r.count() <= 64));
 
         // A 220x1x220 interaction box spans 210 cells and must route to `oversized`.
@@ -934,8 +952,21 @@ mod tests {
             Vector3::new(-10.0, 64.0, -110.0),
             Vector3::new(210.0, 65.0, 110.0),
         );
-        assert!(CellRange::of(&wide).is_some_and(|r| r.count() > MAX_ENTITY_CELLS));
+        assert!(CellRange::of(&wide, ENTITY_CELL_SIZE).is_some_and(|r| r.count() > MAX_ENTITY_CELLS));
         assert!(Index::entity_range(&wide).is_none());
+    }
+
+    #[test]
+    fn player_cell_size_4_splits_clustered_players() {
+        let a = BoundingBox::new(Vector3::new(0.2, 64.0, 0.2), Vector3::new(0.8, 65.8, 0.8));
+        let b = BoundingBox::new(Vector3::new(4.2, 64.0, 0.2), Vector3::new(4.8, 65.8, 0.8));
+        // Players 4 blocks apart share one 16x16x16 entity cell, but land in distinct 4x4x4 player cells.
+        assert!(Index::entity_range(&a) == Index::entity_range(&b));
+        let player_a = PlayerIndex::player_range(&a);
+        let player_b = PlayerIndex::player_range(&b);
+        assert!(player_a.is_some_and(|r| r.count() == 1));
+        assert!(player_b.is_some_and(|r| r.count() == 1));
+        assert!(player_a != player_b);
     }
 
     #[tokio::test]
@@ -959,6 +990,17 @@ mod tests {
                 .get_entity_by_uuid(body.get_entity().entity_uuid)
                 .is_some()
         );
+        let players = world.players.load();
+        assert!(world.entity_index.contains_uuid(
+            &world.entities.load(),
+            &players,
+            body.get_entity().entity_uuid,
+        ));
+        assert!(!world.entity_index.contains_uuid(
+            &world.entities.load(),
+            &players,
+            Uuid::new_v4(),
+        ));
         // A bound change within the same grid cells still changes exact membership.
         body.get_entity().set_pos(Vector3::new(-4.6, 64.0, 0.0));
         assert_eq!(ids(&world, &area), [body.get_entity().entity_id]);
@@ -994,6 +1036,16 @@ mod tests {
                 .get_entity_by_uuid(replacement.entity.entity_uuid)
                 .is_some()
         );
+        assert!(!world.entity_index.contains_uuid(
+            &world.entities.load(),
+            &players,
+            body.get_entity().entity_uuid,
+        ));
+        assert!(world.entity_index.contains_uuid(
+            &world.entities.load(),
+            &players,
+            replacement.entity.entity_uuid,
+        ));
         world.entities.store(Arc::new(Vec::new()));
         let removed = Arc::downgrade(&replacement);
         assert!(ids(&world, &area).is_empty());
