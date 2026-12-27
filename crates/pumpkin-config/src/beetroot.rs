@@ -50,6 +50,8 @@ pub struct BeetrootConfig {
     pub entity_activation_range: EntityActivationRangeConfig,
     /// Dynamic distance-based entity tick activation throttling settings.
     pub dynamic_activation: DynamicActivationConfig,
+    /// Entity ticking scheduler settings.
+    pub entity_tick: EntityTickConfig,
     /// Natural mob spawning settings and per-category caps.
     pub spawning: BeetrootSpawningConfig,
 }
@@ -73,10 +75,27 @@ pub struct BeetrootNetworkingConfig {
 impl Default for BeetrootNetworkingConfig {
     fn default() -> Self {
         Self {
-            max_pending_movement_kb: 1024,
-            max_pending_chunk_kb: 2048,
-            max_chunk_send_mb_per_sec: 35,
+            max_pending_movement_kb: 512,
+            max_pending_chunk_kb: 1024,
+            max_chunk_send_mb_per_sec: 25,
             suppress_micro_push_velocity: true,
+        }
+    }
+}
+
+/// Entity ticking scheduler settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EntityTickConfig {
+    /// Whether to partition distant entity groups (128+ blocks apart) into
+    /// parallel tick regions using a fast O(N) spatial union-find instead of
+    /// Pumpkin's heavier per-entity contact-scan island planner.
+    pub fast_parallel_regions: bool,
+}
+
+impl Default for EntityTickConfig {
+    fn default() -> Self {
+        Self {
+            fast_parallel_regions: true,
         }
     }
 }
@@ -205,9 +224,9 @@ impl Default for CrowdLodConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            full_max_players: 48,
-            half_max_players: 128,
-            crowd_interval_ticks: 10,
+            full_max_players: 24,
+            half_max_players: 64,
+            crowd_interval_ticks: 16,
         }
     }
 }
@@ -544,6 +563,15 @@ impl BeetrootConfig {
             self.dynamic_activation.activation_dist_mod
         );
 
+        out.push_str("entity-tick:\n");
+        out.push_str("  # Partition distant entity groups (128+ blocks apart) into parallel\n");
+        out.push_str("  # tick regions using a fast O(N) spatial union-find.\n");
+        let _ = writeln!(
+            out,
+            "  fast-parallel-regions: {}\n",
+            self.entity_tick.fast_parallel_regions
+        );
+
         out.push_str("spawning:\n");
         out.push_str("  # Evaluate natural mob spawn caps per player instead of globally.\n");
         let _ = writeln!(
@@ -760,6 +788,7 @@ fn apply_setting(
         ["dynamic-activation"] => {
             apply_dynamic_activation(&mut cfg.dynamic_activation, key, value, line_no)
         }
+        ["entity-tick"] => apply_entity_tick(&mut cfg.entity_tick, key, value, line_no),
         ["spawning"] => apply_spawning(&mut cfg.spawning, key, value, line_no),
         ["spawning", "mob-caps"] => apply_mob_cap(&mut cfg.spawning.mob_caps, key, value, line_no),
         _ => Ok(()),
@@ -848,6 +877,19 @@ fn apply_dynamic_activation(
         "max-tick-freq" => cfg.max_tick_freq = parse_int(value, &full_key, line_no)?,
         "activation-dist-mod" => cfg.activation_dist_mod = parse_int(value, &full_key, line_no)?,
         _ => {}
+    }
+    Ok(())
+}
+
+fn apply_entity_tick(
+    cfg: &mut EntityTickConfig,
+    key: &str,
+    value: &str,
+    line_no: usize,
+) -> Result<(), String> {
+    let full_key = format!("entity-tick.{key}");
+    if key == "fast-parallel-regions" {
+        cfg.fast_parallel_regions = parse_bool(value, &full_key, line_no)?;
     }
     Ok(())
 }
@@ -976,6 +1018,9 @@ dynamic-activation:
   max-tick-freq: 15
   activation_dist_mod: 8
 
+entity-tick:
+  fast_parallel_regions: false
+
 spawning:
   per-player-mob-spawns: false
   ticks_per_monster_spawns: 4
@@ -1021,6 +1066,14 @@ spawning:
         assert_eq!(cfg.dynamic_activation.start_distance, 16);
         assert_eq!(cfg.dynamic_activation.max_tick_freq, 15);
         assert_eq!(cfg.dynamic_activation.activation_dist_mod, 8);
+        assert!(default.entity_tick.fast_parallel_regions);
+        assert!(!cfg.entity_tick.fast_parallel_regions);
+        assert_eq!(default.networking.max_pending_movement_kb, 512);
+        assert_eq!(default.networking.max_pending_chunk_kb, 1024);
+        assert_eq!(default.networking.max_chunk_send_mb_per_sec, 25);
+        assert_eq!(default.entity_lod.crowd.full_max_players, 24);
+        assert_eq!(default.entity_lod.crowd.half_max_players, 64);
+        assert_eq!(default.entity_lod.crowd.crowd_interval_ticks, 16);
         assert_eq!(default.spawning.max_spawn_chunks_per_tick, 512);
         assert!(!cfg.spawning.per_player_mob_spawns);
         assert_eq!(cfg.spawning.ticks_per_monster_spawns, 4);
@@ -1109,16 +1162,16 @@ spawning:
 
         let custom = BeetrootConfig {
             networking: super::BeetrootNetworkingConfig {
-                max_pending_movement_kb: 512,
+                max_pending_movement_kb: 256,
                 max_pending_chunk_kb: 1536,
                 max_chunk_send_mb_per_sec: 20,
                 ..super::BeetrootNetworkingConfig::default()
             },
             entity_lod: super::BeetrootEntityLodConfig {
                 crowd: super::CrowdLodConfig {
-                    full_max_players: 24,
-                    half_max_players: 64,
-                    crowd_interval_ticks: 15,
+                    full_max_players: 16,
+                    half_max_players: 48,
+                    crowd_interval_ticks: 20,
                     ..super::CrowdLodConfig::default()
                 },
                 ..super::BeetrootEntityLodConfig::default()
@@ -1133,6 +1186,9 @@ spawning:
                 max_tick_freq: 10,
                 activation_dist_mod: 5,
                 ..super::DynamicActivationConfig::default()
+            },
+            entity_tick: super::EntityTickConfig {
+                fast_parallel_regions: false,
             },
             spawning: super::BeetrootSpawningConfig {
                 ticks_per_monster_spawns: 5,

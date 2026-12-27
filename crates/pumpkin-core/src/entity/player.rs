@@ -3638,8 +3638,63 @@ impl Player {
     }
 
     /// Inbound packets go first, for all players, so every tick sees this tick's moves.
+    #[must_use]
+    pub fn prepare_chunk_batch_for_tick(
+        &self,
+        world: &Arc<World>,
+        server: &Server,
+    ) -> Option<crate::net::chunk_sender::PreparedBatch> {
+        if self.client.spawn_pending() {
+            return None;
+        }
+        let mut sender = self.chunk_sender.try_lock().ok()?;
+        if let Ok(listener) = self.chunk_listener.try_lock() {
+            let watched = self.watched_section.load();
+            while let Ok((pos, _)) = listener.try_recv() {
+                if watched.is_within_distance(pos.x, pos.y) && !sender.is_chunk_ready(&pos) {
+                    sender.enqueue_chunk(pos);
+                }
+            }
+        }
+
+        let chunk_budget = (pumpkin_config::beetroot::get()
+            .networking
+            .max_chunk_send_mb_per_sec
+            > 0)
+            .then_some(&server.chunk_send_budget_bytes);
+        if matches!(self.client.as_ref(), ClientPlatform::SimulatedPlayer(_))
+            || self
+                .client
+                .java()
+                .is_some_and(crate::net::java::JavaClient::is_chunk_queue_congested)
+            || chunk_budget.is_some_and(|budget| budget.load(Ordering::Relaxed) <= 0)
+        {
+            return None;
+        }
+
+        let player_chunk = self.get_entity().chunk_pos.load();
+        let epoch = self.chunk_send_epoch.load(Ordering::Relaxed);
+        let version = match self.client.as_ref() {
+            ClientPlatform::Java(java_client) => java_client.version.load(),
+            ClientPlatform::Bedrock(_) => JavaMinecraftVersion::V_1_20_2,
+            ClientPlatform::SimulatedPlayer(_) => JavaMinecraftVersion::Unknown,
+        };
+        let view_distance = self.watched_section.load().view_distance;
+        sender.prepare_batch(&world.level, player_chunk, view_distance, epoch, version)
+    }
+
+    pub fn tick(&self, server: &Server) {
+        let world = self.world();
+        let prepared_batch = self.prepare_chunk_batch_for_tick(&world, server);
+        self.tick_with_prepared_batch(server, prepared_batch);
+    }
+
     #[expect(clippy::too_many_lines)]
-    pub fn tick<'a>(&'a self, server: &'a Server) {
+    pub fn tick_with_prepared_batch(
+        &self,
+        server: &Server,
+        prepared_batch: Option<crate::net::chunk_sender::PreparedBatch>,
+    ) {
         use statistics::CustomStatistic;
 
         if self.client.spawn_pending() {
@@ -3839,50 +3894,17 @@ impl Player {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .tick();
-        if let Ok(listener) = self.chunk_listener.try_lock()
-            && let Ok(mut sender) = self.chunk_sender.try_lock()
-        {
-            let watched = self.watched_section.load();
-            while let Ok((pos, _)) = listener.try_recv() {
-                if watched.is_within_distance(pos.x, pos.y) && !sender.is_chunk_ready(&pos) {
-                    sender.enqueue_chunk(pos);
-                }
-            }
-        }
-
         let world = self.world();
-        let player_chunk = self.get_entity().chunk_pos.load();
-        let epoch = self.chunk_send_epoch.load(Ordering::Relaxed);
-        let version = match self.client.as_ref() {
-            ClientPlatform::Java(java_client) => java_client.version.load(),
-            ClientPlatform::Bedrock(_) => JavaMinecraftVersion::V_1_20_2,
-            ClientPlatform::SimulatedPlayer(_) => JavaMinecraftVersion::Unknown,
-        };
-
-        let view_distance = self.watched_section.load().view_distance;
-        let chunk_budget = (pumpkin_config::beetroot::get()
-            .networking
-            .max_chunk_send_mb_per_sec
-            > 0)
-            .then_some(&server.chunk_send_budget_bytes);
-        let prepared_batch = if matches!(self.client.as_ref(), ClientPlatform::SimulatedPlayer(_))
-            || self
-                .client
-                .java()
-                .is_some_and(crate::net::java::JavaClient::is_chunk_queue_congested)
-            || chunk_budget.is_some_and(|budget| budget.load(Ordering::Relaxed) <= 0)
-        {
-            None
-        } else {
-            self.chunk_sender.try_lock().ok().and_then(|mut sender| {
-                sender.prepare_batch(&world.level, player_chunk, view_distance, epoch, version)
-            })
-        };
 
         if let Some(batch) = prepared_batch {
             match self.client.as_ref() {
                 ClientPlatform::Java(_) => {
                     let mut batch = batch;
+                    let chunk_budget = (pumpkin_config::beetroot::get()
+                        .networking
+                        .max_chunk_send_mb_per_sec
+                        > 0)
+                        .then_some(&server.chunk_send_budget_bytes);
                     let cancelled = if server.plugin_manager.has_chunk_send_handlers()
                         && let Some(server_arc) = world.server.upgrade()
                     {

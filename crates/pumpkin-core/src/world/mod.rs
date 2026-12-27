@@ -1767,14 +1767,21 @@ impl World {
         let player_count = players.len();
 
         let t_players = std::time::Instant::now();
-        crate::net::chunk_sender::ChunkSender::pre_encode_unique_chunks(
+        let prepared_batches: Vec<Option<crate::net::chunk_sender::PreparedBatch>> = players
+            .par_iter()
+            .map(|player| player.prepare_chunk_batch_for_tick(self, server))
+            .collect();
+        crate::net::chunk_sender::ChunkSender::encode_unique_batch_misses(
+            &prepared_batches,
             self,
-            players.as_slice(),
-            256,
+            128,
         );
-        players.par_iter().for_each(|player| {
-            player.tick(server);
-        });
+        players
+            .par_iter()
+            .zip(prepared_batches)
+            .for_each(|(player, batch)| {
+                player.tick_with_prepared_batch(server, batch);
+            });
         let player_tick_elapsed = t_players.elapsed();
         self.refresh_spatial_players();
         let t_push = std::time::Instant::now();
@@ -1835,34 +1842,6 @@ impl World {
         let despawns_in_peaceful = |entity: &dyn EntityBase| {
             !entity.get_entity().entity_type.allowed_in_peaceful && entity.get_mob().is_some()
         };
-        let needs_ordered_entity_ticks = {
-            let info = self.level_info.load();
-            tickable.iter().any(|entity| {
-                let base = entity.get_entity();
-                // Rideable minecarts can board entities. Command block minecarts can
-                // mount them or change difficulty during their turn.
-                base.entity_type == &EntityType::MINECART
-                    || (info.game_rules.command_blocks_work
-                        && base.entity_type == &EntityType::COMMAND_BLOCK_MINECART)
-                    || (info.difficulty == Difficulty::Peaceful
-                        && despawns_in_peaceful(entity.as_ref()))
-                    || base.has_vehicle()
-            })
-        };
-        // Discarding a mob can dismount riders and release a leash at a saved position.
-        // Entities that can affect each other tick in list order; separate islands run in
-        // parallel.
-        let islands = if needs_ordered_entity_ticks {
-            None
-        } else {
-            self.plan_entity_islands(
-                &server.plugin_manager,
-                &server.advanced_config.world.entity_islands,
-                &entities_to_tick,
-                &tickable,
-                &players,
-            )
-        };
         let first_order = self.level.reserve_entity_tick_orders(tickable.len());
         let set_turn_order = |index: usize| {
             order::set_entity_order(Some(first_order + index as u64 * order::ORDERS_PER_ENTITY));
@@ -1885,85 +1864,190 @@ impl World {
             despawns_in_peaceful(tickable[index].as_ref())
                 && self.level_info.load().difficulty == Difficulty::Peaceful
         };
-        if let Some(islands) = islands {
-            // A late switch to Peaceful can require removals with unbounded effects.
-            // Skip the mob's turn. Other entities can still find, damage, or kill it
-            // before the serial discard runs.
-            let mut deferred: Vec<_> = islands
-                .islands
-                .par_iter()
-                .with_max_len(1)
-                .flat_map_iter(|island| {
-                    let mut deferred = Vec::new();
-                    for &index in island {
-                        if tickable[index].get_entity().is_removed() {
-                            continue;
+        let tick_serial = |index: usize, ticking: &std::cell::OnceCell<FxHashSet<i32>>| {
+            let entity = tickable[index];
+            let base = entity.get_entity();
+            if base.is_removed() {
+                return;
+            }
+            if should_discard(index) {
+                discard_peaceful_mob(index);
+                return;
+            }
+            // Vanilla still checks despawn at the rider's own slot. Its gameplay
+            // tick happens when its vehicle reaches the passenger tree.
+            if base.get_vehicle().is_some_and(|vehicle| {
+                // A plugin can mount an entity on a player. A root player runs in
+                // the player phase, so its passenger still needs a list turn.
+                let vehicle_can_tick_passengers =
+                    vehicle.get_player().is_none() || vehicle.is_passenger();
+                let vehicle = vehicle.get_entity();
+                vehicle_can_tick_passengers
+                    && !vehicle.is_removed()
+                    && vehicle.has_passenger(base.entity_id)
+            }) {
+                return;
+            }
+            set_turn_order(index);
+            tick_entity(entity.as_ref(), server);
+            if !base.is_removed() && base.has_passengers() {
+                let ticking = ticking.get_or_init(|| {
+                    tickable
+                        .iter()
+                        .map(|entity| entity.get_entity().entity_id)
+                        .collect()
+                });
+                tick_passengers(entity.as_ref(), ticking, server);
+            }
+        };
+        let use_fast_regions = pumpkin_config::beetroot::get()
+            .entity_tick
+            .fast_parallel_regions
+            && tickable.len() >= 16
+            && !entity_islands::plugins_observe_entity_ticks(&server.plugin_manager);
+        if use_fast_regions {
+            let (difficulty, command_blocks_work) = {
+                let info = self.level_info.load();
+                (info.difficulty, info.game_rules.command_blocks_work)
+            };
+            let plan = entities::fast_regions::partition_fast_regions(
+                &tickable,
+                &server.plugin_manager,
+                difficulty,
+                command_blocks_work,
+            );
+            if plan.parallel_regions.len() >= 2 {
+                // A late switch to Peaceful can require removals with unbounded effects.
+                // Skip the mob's turn and discard it serially after the parallel pass.
+                let mut deferred: Vec<_> = plan
+                    .parallel_regions
+                    .par_iter()
+                    .with_max_len(1)
+                    .flat_map_iter(|region| {
+                        let mut deferred = Vec::new();
+                        for &index in region {
+                            if tickable[index].get_entity().is_removed() {
+                                continue;
+                            }
+                            if should_discard(index) {
+                                deferred.push(index);
+                            } else {
+                                set_turn_order(index);
+                                tick_entity(tickable[index].as_ref(), server);
+                            }
                         }
-                        if should_discard(index) {
-                            deferred.push(index);
-                        } else {
-                            #[cfg(debug_assertions)]
-                            entity_islands::enter(&islands, tickable[index].get_entity().entity_id);
-                            set_turn_order(index);
-                            tick_entity(tickable[index].as_ref(), server);
+                        order::set_entity_order(None);
+                        deferred
+                    })
+                    .collect();
+                let ticking = std::cell::OnceCell::new();
+                for &index in &plan.serial_tail {
+                    tick_serial(index, &ticking);
+                }
+                if !deferred.is_empty() {
+                    deferred.sort_unstable();
+                    for index in deferred {
+                        discard_peaceful_mob(index);
+                    }
+                }
+                order::set_entity_order(None);
+                // Position riders for any mount established during the parallel pass without
+                // double-ticking passengers that already ran in `serial_tail`.
+                plan.parallel_regions.par_iter().for_each(|region| {
+                    for &index in region {
+                        let entity = tickable[index];
+                        if !entity.is_passenger() && entity.get_entity().has_passengers() {
+                            crate::entity::ride_tick_riders(entity.as_ref());
                         }
                     }
-                    order::set_entity_order(None);
-                    #[cfg(debug_assertions)]
-                    entity_islands::leave();
-                    deferred
-                })
-                .collect();
-            deferred.sort_unstable();
-            for index in deferred {
-                discard_peaceful_mob(index);
-            }
-            order::set_entity_order(None);
-            // Position riders outside the parallel workers, including links established
-            // externally after the tick was planned.
-            tickable.par_iter().for_each(|entity| {
-                if !entity.is_passenger() && entity.get_entity().has_passengers() {
-                    crate::entity::ride_tick_riders(entity.as_ref());
+                });
+            } else {
+                let ticking = std::cell::OnceCell::new();
+                for index in 0..tickable.len() {
+                    tick_serial(index, &ticking);
                 }
-            });
+                order::set_entity_order(None);
+            }
         } else {
-            let ticking = std::cell::OnceCell::new();
-            for (index, entity) in tickable.iter().enumerate() {
-                let base = entity.get_entity();
-                if base.is_removed() {
-                    continue;
-                }
-                if should_discard(index) {
+            let needs_ordered_entity_ticks = {
+                let info = self.level_info.load();
+                tickable.iter().any(|entity| {
+                    let base = entity.get_entity();
+                    // Rideable minecarts can board entities. Command block minecarts can
+                    // mount them or change difficulty during their turn.
+                    base.entity_type == &EntityType::MINECART
+                        || (info.game_rules.command_blocks_work
+                            && base.entity_type == &EntityType::COMMAND_BLOCK_MINECART)
+                        || (info.difficulty == Difficulty::Peaceful
+                            && despawns_in_peaceful(entity.as_ref()))
+                        || base.has_vehicle()
+                })
+            };
+            // Discarding a mob can dismount riders and release a leash at a saved position.
+            // Entities that can affect each other tick in list order; separate islands run in
+            // parallel.
+            let islands = if needs_ordered_entity_ticks {
+                None
+            } else {
+                self.plan_entity_islands(
+                    &server.plugin_manager,
+                    &server.advanced_config.world.entity_islands,
+                    &entities_to_tick,
+                    &tickable,
+                    &players,
+                )
+            };
+            if let Some(islands) = islands {
+                // A late switch to Peaceful can require removals with unbounded effects.
+                // Skip the mob's turn. Other entities can still find, damage, or kill it
+                // before the serial discard runs.
+                let mut deferred: Vec<_> = islands
+                    .islands
+                    .par_iter()
+                    .with_max_len(1)
+                    .flat_map_iter(|island| {
+                        let mut deferred = Vec::new();
+                        for &index in island {
+                            if tickable[index].get_entity().is_removed() {
+                                continue;
+                            }
+                            if should_discard(index) {
+                                deferred.push(index);
+                            } else {
+                                #[cfg(debug_assertions)]
+                                entity_islands::enter(
+                                    &islands,
+                                    tickable[index].get_entity().entity_id,
+                                );
+                                set_turn_order(index);
+                                tick_entity(tickable[index].as_ref(), server);
+                            }
+                        }
+                        order::set_entity_order(None);
+                        #[cfg(debug_assertions)]
+                        entity_islands::leave();
+                        deferred
+                    })
+                    .collect();
+                deferred.sort_unstable();
+                for index in deferred {
                     discard_peaceful_mob(index);
-                    continue;
                 }
-                // Vanilla still checks despawn at the rider's own slot. Its gameplay
-                // tick happens when its vehicle reaches the passenger tree.
-                if base.get_vehicle().is_some_and(|vehicle| {
-                    // A plugin can mount an entity on a player. A root player runs in
-                    // the player phase, so its passenger still needs a list turn.
-                    let vehicle_can_tick_passengers =
-                        vehicle.get_player().is_none() || vehicle.is_passenger();
-                    let vehicle = vehicle.get_entity();
-                    vehicle_can_tick_passengers
-                        && !vehicle.is_removed()
-                        && vehicle.has_passenger(base.entity_id)
-                }) {
-                    continue;
+                order::set_entity_order(None);
+                // Position riders outside the parallel workers, including links established
+                // externally after the tick was planned.
+                tickable.par_iter().for_each(|entity| {
+                    if !entity.is_passenger() && entity.get_entity().has_passengers() {
+                        crate::entity::ride_tick_riders(entity.as_ref());
+                    }
+                });
+            } else {
+                let ticking = std::cell::OnceCell::new();
+                for index in 0..tickable.len() {
+                    tick_serial(index, &ticking);
                 }
-                set_turn_order(index);
-                tick_entity(entity.as_ref(), server);
-                if !base.is_removed() && base.has_passengers() {
-                    let ticking = ticking.get_or_init(|| {
-                        tickable
-                            .iter()
-                            .map(|entity| entity.get_entity().entity_id)
-                            .collect()
-                    });
-                    tick_passengers(entity.as_ref(), ticking, server);
-                }
+                order::set_entity_order(None);
             }
-            order::set_entity_order(None);
         }
         self.order_tick_spawns();
         let entity_elapsed = t_entities.elapsed();

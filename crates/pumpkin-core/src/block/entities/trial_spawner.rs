@@ -81,24 +81,32 @@ impl PlayerDetector {
 
         match self {
             Self::NoCreativePlayers | Self::IncludingCreativePlayers => {
-                let players = world.players.load();
-                players
-                    .iter()
-                    .filter_map(|player| {
-                        let mode = player.gamemode.load();
-                        if mode == pumpkin_util::GameMode::Spectator
-                            || (self == Self::NoCreativePlayers
-                                && mode == pumpkin_util::GameMode::Creative)
-                        {
-                            return None;
-                        }
-                        let ent = player.get_entity();
-                        let pos = ent.block_pos.load().to_f64();
-                        (pos.squared_distance_to_vec(&spawner_pos.to_f64()) < max_dist_sq
-                            && can_see_spawner(player.eye_position()))
-                        .then_some(player.gameprofile.id)
-                    })
-                    .collect()
+                if range.is_nan() || range <= 0.0 {
+                    return Vec::new();
+                }
+                let search_radius = range + 1.0;
+                if !world.has_non_spectator_player_within(center, search_radius) {
+                    return Vec::new();
+                }
+                let spawner_pos_f64 = spawner_pos.to_f64();
+                let mut detected = Vec::new();
+                world.for_each_player_in_radius(center, search_radius, |player, _| {
+                    let mode = player.gamemode.load();
+                    if mode == pumpkin_util::GameMode::Spectator
+                        || (self == Self::NoCreativePlayers
+                            && mode == pumpkin_util::GameMode::Creative)
+                    {
+                        return;
+                    }
+                    let ent = player.get_entity();
+                    let pos = ent.block_pos.load().to_f64();
+                    if pos.squared_distance_to_vec(&spawner_pos_f64) < max_dist_sq
+                        && can_see_spawner(player.eye_position())
+                    {
+                        detected.push(player.gameprofile.id);
+                    }
+                });
+                detected
             }
             Self::Sheep => {
                 let entities = world.entities.load();

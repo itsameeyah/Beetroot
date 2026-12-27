@@ -988,8 +988,7 @@ impl TrackedEntity {
         if raw_packets.is_empty() {
             return None;
         }
-        let periodic_resync = ((world_age.max(0) as u64).wrapping_add(self.entity_id as u64))
-            .is_multiple_of(60);
+        let periodic_resync = lod_tier_due(world_age, self.entity_id, base_interval, 400);
         let force_resync = periodic_resync && emitted_move;
         let has_urgent =
             meta_bytes.is_some() || vel_bytes_saved.is_some() || sent_absolute || force_resync;

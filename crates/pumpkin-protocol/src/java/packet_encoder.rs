@@ -152,6 +152,7 @@ impl<W: AsyncWrite + Unpin> TCPNetworkEncoder<W> {
             Err(err) => Err(err),
         };
         self.frame_scratch = frame;
+        self.shrink_frame_scratch();
         result
     }
 
@@ -178,6 +179,13 @@ impl<W: AsyncWrite + Unpin> TCPNetworkEncoder<W> {
         if self.compression_scratch.capacity() > 128 * 1024 {
             self.compression_scratch.clear();
             self.compression_scratch.shrink_to(64 * 1024);
+        }
+    }
+
+    fn shrink_frame_scratch(&mut self) {
+        if self.frame_scratch.capacity() > 128 * 1024 {
+            self.frame_scratch.clear();
+            self.frame_scratch.shrink_to(64 * 1024);
         }
     }
 

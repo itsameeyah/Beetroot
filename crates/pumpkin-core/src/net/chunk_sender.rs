@@ -704,66 +704,33 @@ impl ChunkSender {
         Some(EncodedChunk::new(pos, Bytes::from(chunk_buf), chunk))
     }
 
-    pub fn pre_encode_unique_chunks(
+    pub fn encode_unique_batch_misses(
+        batches: &[Option<PreparedBatch>],
         world: &crate::world::World,
-        players: &[Arc<crate::entity::player::Player>],
         max_unique_chunks: usize,
     ) {
-        if max_unique_chunks == 0 || players.is_empty() {
+        if max_unique_chunks == 0 || batches.is_empty() {
             return;
         }
-        let loaded_chunks = &world.level.loaded_chunks;
         let cache = &world.encoded_chunk_cache;
         let mut seen = FxHashSet::default();
         let mut to_encode = Vec::with_capacity(max_unique_chunks.min(64));
 
-        'outer: for player in players {
-            if player
-                .client
-                .java()
-                .is_none_or(JavaClient::is_chunk_queue_congested)
-            {
-                continue;
-            }
-            let Ok(sender) = player.chunk_sender.try_lock() else {
-                continue;
-            };
-            if sender.pending_chunks.is_empty() || sender.in_flight_batches >= sender.max_in_flight {
-                continue;
-            }
-            let max_batch = sender.desired_rate.max(1.0);
-            let projected_quota = (sender.send_quota + sender.desired_rate).min(max_batch);
-            if projected_quota < 1.0 {
-                continue;
-            }
-            let player_limit = projected_quota.floor() as usize;
-            let mut added_for_player = 0usize;
-
-            for &pos in &sender.pending_chunks {
+        'outer: for batch in batches.iter().flatten() {
+            for candidate in &batch.chunks {
                 if to_encode.len() >= max_unique_chunks {
                     break 'outer;
                 }
-                if added_for_player >= player_limit {
-                    break;
-                }
-                if !seen.insert(pos) {
+                if !seen.insert(candidate.position) {
                     continue;
                 }
-                let Some(chunk) = loaded_chunks.get(&pos).map(|entry| entry.value().clone()) else {
-                    continue;
-                };
-                let candidate = PreparedChunk {
-                    position: pos,
-                    chunk,
-                };
                 if cache
-                    .get(&pos)
-                    .is_some_and(|cached| cached.is_fresh_for(&candidate))
+                    .get(&candidate.position)
+                    .is_some_and(|cached| cached.is_fresh_for(candidate))
                 {
                     continue;
                 }
-                to_encode.push(candidate);
-                added_for_player += 1;
+                to_encode.push((candidate, batch));
             }
         }
 
@@ -771,13 +738,13 @@ impl ChunkSender {
             return;
         }
 
-        let biome_zoom_seed = world.level.biome_zoom_seed();
-        let has_skylight = world.level.world_gen.load().dimension().has_skylight;
-
-        to_encode.par_iter().for_each(|candidate| {
-            if let Some(encoded) =
-                Self::encode_chunk_data(candidate, loaded_chunks, biome_zoom_seed, has_skylight)
-            {
+        to_encode.par_iter().for_each(|(candidate, batch)| {
+            if let Some(encoded) = Self::encode_chunk_data(
+                candidate,
+                &batch.loaded_chunks,
+                batch.biome_zoom_seed,
+                batch.has_skylight,
+            ) {
                 cache.insert(encoded.position, encoded);
             }
         });

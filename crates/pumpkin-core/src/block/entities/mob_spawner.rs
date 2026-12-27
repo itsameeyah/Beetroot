@@ -170,14 +170,33 @@ impl BaseSpawner {
 }
 
 fn is_near_player(world: &World, position: BlockPos, required_player_range: i32) -> bool {
+    if required_player_range == 0 {
+        return false;
+    }
+    if required_player_range < 0 {
+        return world
+            .players
+            .load()
+            .iter()
+            .any(|p| !p.is_spectator() && p.living_entity.is_alive());
+    }
     let center = position.to_centered_f64();
-    let max_player_dist_sq = f64::from(required_player_range).powi(2);
-    world.players.load().iter().any(|p| {
-        !p.is_spectator()
+    let radius = f64::from(required_player_range);
+    if !world.has_non_spectator_player_within(center, radius) {
+        return false;
+    }
+    let max_player_dist_sq = radius.powi(2);
+    let mut found = false;
+    world.for_each_player_in_radius(center, radius, |p, dist_sq| {
+        if !found
+            && !p.is_spectator()
             && p.living_entity.is_alive()
-            && (required_player_range < 0
-                || p.get_entity().pos.load().squared_distance_to_vec(&center) < max_player_dist_sq)
-    })
+            && dist_sq < max_player_dist_sq
+        {
+            found = true;
+        }
+    });
+    found
 }
 
 pub(super) fn spawn_position(

@@ -135,7 +135,7 @@ impl PendingConnection {
             version: AtomicCell::new(CURRENT_MC_VERSION),
             connection_state: AtomicCell::new(ConnectionState::HandShake),
             close_token: CancellationToken::new(),
-            network_writer: TCPNetworkEncoder::new(BufWriter::with_capacity(64 * 1024, write)),
+            network_writer: TCPNetworkEncoder::new(BufWriter::with_capacity(16 * 1024, write)),
             network_reader: TCPNetworkDecoder::new(BufReader::with_capacity(16 * 1024, read)),
             gameprofile: None,
             config: None,
