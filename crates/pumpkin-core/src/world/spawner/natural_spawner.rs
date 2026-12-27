@@ -214,6 +214,10 @@ impl LocalMobCapCalculator {
                                     let dy = y - p.pos.y;
                                     let dz = z - p.pos.z;
                                     let dist_sq = dx * dx + dy * dy + dz * dz;
+                                    // Callers immediately reject candidates within 24 blocks.
+                                    if dist_sq <= 576.0 {
+                                        return Some(dist_sq);
+                                    }
                                     if dist_sq < min_dst_sq {
                                         min_dst_sq = dist_sq;
                                         found = true;
@@ -338,6 +342,36 @@ impl LocalMobCapCalculator {
     ) -> bool {
         let cap = configured_mob_cap(category);
         if cap <= 0 {
+            return false;
+        }
+        if let (Some(active_players), Some(player_cells)) =
+            (&self.active_players, &self.player_cells)
+        {
+            let cx = chunk_pos.x >> 3;
+            let cz = chunk_pos.y >> 3;
+            for dx_cell in -1..=1 {
+                for dz_cell in -1..=1 {
+                    if let Some(indices) =
+                        player_cells.get(&Vector2::new(cx + dx_cell, cz + dz_cell))
+                    {
+                        for &idx in indices {
+                            if let Some(p) = active_players.get(idx)
+                                && (chunk_pos.x - p.chunk_pos.x).abs() <= 9
+                                && (chunk_pos.y - p.chunk_pos.y).abs() <= 9
+                                && Self::calc_distance(chunk_pos, &p.pos) < 16384.0
+                            {
+                                if let Some(count) = self.player_mob_counts.get(&p.entity_id) {
+                                    if count.0[category.id].load(Relaxed) < cap {
+                                        return true;
+                                    }
+                                } else {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             return false;
         }
         let players = self.get_players_near(world, chunk_pos);

@@ -580,6 +580,20 @@ impl Brain {
         self.tick_sensors(world, mob, time, 0)
     }
 
+    /// DAB-throttled tick: decays memories and advances already-running behaviors
+    /// while skipping sensor updates and new behavior start evaluation.
+    pub(crate) fn begin_tick_throttled(
+        &mut self,
+        world: &Arc<World>,
+        mob: &dyn Mob,
+        time: i64,
+    ) -> Vec<BrainEffect> {
+        self.next_callback = None;
+        Self::apply_pending_memory_clear(&mut self.state, mob);
+        self.state.memories.tick();
+        self.advance_running_behaviors(world, mob, time, 0, false)
+    }
+
     pub(crate) fn begin_stop(
         &mut self,
         world: &Arc<World>,

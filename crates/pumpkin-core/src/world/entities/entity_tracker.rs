@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use bytes::{BufMut, Bytes};
 use crossbeam::atomic::AtomicCell;
 use dashmap::DashMap;
-use pumpkin_config::beetroot::LodTierConfig;
+use pumpkin_config::beetroot::{CrowdLodConfig, LodTierConfig};
 use pumpkin_data::entity::EntityType;
 use pumpkin_data::packet::CURRENT_MC_VERSION;
 use pumpkin_protocol::bedrock::client::level_event::CVibrationSignal;
@@ -139,14 +139,177 @@ impl EncodedJavaBatch {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TierAnchor {
+    q_x: i64,
+    q_y: i64,
+    q_z: i64,
+    yaw: u8,
+    pitch: u8,
+    head: u8,
+}
+
+impl TierAnchor {
+    const fn from_quantized(q_now: (i64, i64, i64), yaw: u8, pitch: u8, head: u8) -> Self {
+        Self {
+            q_x: q_now.0,
+            q_y: q_now.1,
+            q_z: q_now.2,
+            yaw,
+            pitch,
+            head,
+        }
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct PlayerTierAnchors {
+    half: Option<TierAnchor>,
+    quarter: Option<TierAnchor>,
+    crowd: Option<TierAnchor>,
+}
+
+impl PlayerTierAnchors {
+    const fn reset_all(&mut self, anchor: TierAnchor) {
+        self.half = Some(anchor);
+        self.quarter = Some(anchor);
+        self.crowd = Some(anchor);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TierDeltaChoice {
+    None,
+    Delta {
+        delta: Option<Vector3<i16>>,
+        body_rot_changed: bool,
+        head_changed: bool,
+    },
+    Absolute,
+}
+
+fn compute_tier_delta(
+    anchor: Option<TierAnchor>,
+    q_now: (i64, i64, i64),
+    yaw: u8,
+    pitch: u8,
+    head: u8,
+    include_head_rot: bool,
+) -> TierDeltaChoice {
+    let Some(prev) = anchor else {
+        return TierDeltaChoice::Absolute;
+    };
+    let q_dx = q_now.0 - prev.q_x;
+    let q_dy = q_now.1 - prev.q_y;
+    let q_dz = q_now.2 - prev.q_z;
+    let pos_changed = q_dx != 0 || q_dy != 0 || q_dz != 0;
+    let body_rot_changed = yaw != prev.yaw || pitch != prev.pitch;
+    let head_changed = include_head_rot && head != prev.head;
+    if !pos_changed && !body_rot_changed && !head_changed {
+        return TierDeltaChoice::None;
+    }
+    if !pos_changed {
+        return TierDeltaChoice::Delta {
+            delta: None,
+            body_rot_changed,
+            head_changed,
+        };
+    }
+    let dx_blocks = (q_dx as f64) / 4096.0;
+    let dy_blocks = (q_dy as f64) / 4096.0;
+    let dz_blocks = (q_dz as f64) / 4096.0;
+    let delta_blocks_sq =
+        dx_blocks.mul_add(dx_blocks, dy_blocks.mul_add(dy_blocks, dz_blocks * dz_blocks));
+    match (i16::try_from(q_dx), i16::try_from(q_dy), i16::try_from(q_dz)) {
+        (Ok(x), Ok(y), Ok(z)) if delta_blocks_sq < 64.0 => TierDeltaChoice::Delta {
+            delta: Some(Vector3::new(x, y, z)),
+            body_rot_changed,
+            head_changed,
+        },
+        _ => TierDeltaChoice::Absolute,
+    }
+}
+
+#[expect(clippy::too_many_arguments)]
+fn encode_tier_delta_batch(
+    entity_id: i32,
+    anchor: &mut Option<TierAnchor>,
+    current_pos: Vector3<f64>,
+    q_now: (i64, i64, i64),
+    yaw_f: f32,
+    pitch_f: f32,
+    head_f: f32,
+    yaw: u8,
+    pitch: u8,
+    head: u8,
+    on_ground: bool,
+    include_head_rot: bool,
+) -> Option<EncodedJavaBatch> {
+    let choice = compute_tier_delta(*anchor, q_now, yaw, pitch, head, include_head_rot);
+    let now_anchor = TierAnchor::from_quantized(q_now, yaw, pitch, head);
+    let id = VarInt(entity_id);
+    let mut raw = Vec::with_capacity(2);
+    match choice {
+        TierDeltaChoice::None => return None,
+        TierDeltaChoice::Delta {
+            delta,
+            body_rot_changed,
+            head_changed,
+        } => {
+            match (delta, body_rot_changed) {
+                (Some(d), true) => push_encoded_java_packet(
+                    &mut raw,
+                    &CUpdateEntityPosRot::new(id, d, yaw, pitch, on_ground),
+                ),
+                (Some(d), false) => {
+                    push_encoded_java_packet(&mut raw, &CUpdateEntityPos::new(id, d, on_ground));
+                }
+                (None, true) => push_encoded_java_packet(
+                    &mut raw,
+                    &CUpdateEntityRot::new(id, yaw, pitch, on_ground),
+                ),
+                (None, false) => {}
+            }
+            if head_changed {
+                push_encoded_java_packet(&mut raw, &CHeadRot::new(id, head));
+            }
+            *anchor = Some(now_anchor);
+        }
+        TierDeltaChoice::Absolute => {
+            push_encoded_java_packet(
+                &mut raw,
+                &CEntityPositionSync::new(
+                    id,
+                    current_pos,
+                    Vector3::new(0.0, 0.0, 0.0),
+                    yaw_f,
+                    pitch_f,
+                    head_f,
+                    on_ground,
+                ),
+            );
+            push_encoded_java_packet(&mut raw, &CHeadRot::new(id, head));
+            *anchor = Some(now_anchor);
+        }
+    }
+    (!raw.is_empty()).then(|| EncodedJavaBatch::from_raw(raw))
+}
+
 struct PlayerTickUpdate {
     tracked: Arc<TrackedEntity>,
     pos: Vector3<f64>,
     has_urgent: bool,
     half_tier_due: bool,
     quarter_tier_due: bool,
+    crowd_tier_due: bool,
     full: EncodedJavaBatch,
-    /// Drift-free absolute position + head rotation sync batch for half/quarter LOD viewers.
+    /// Drift-free delta (or fallback sync) batch for half-rate LOD viewers.
+    half: Option<EncodedJavaBatch>,
+    /// Drift-free delta (or fallback sync) batch for quarter-rate LOD viewers.
+    quarter: Option<EncodedJavaBatch>,
+    /// Drift-free delta (or fallback sync) batch for crowd-throttled LOD viewers.
+    crowd: Option<EncodedJavaBatch>,
+    /// Drift-free absolute position + head rotation sync batch for urgent/periodic resyncs.
     sync: Option<EncodedJavaBatch>,
 }
 
@@ -429,6 +592,7 @@ pub struct TrackedEntity {
     pub last_section_pos: AtomicCell<Vector3<i32>>,
     pos_dirty: AtomicBool,
     pending_player_move: Mutex<Option<PendingPlayerMove>>,
+    player_tier_anchors: Mutex<PlayerTierAnchors>,
     last_player_move_flush_tick: AtomicI64,
     tick_count: AtomicU32,
     teleport_delay: AtomicU32,
@@ -479,6 +643,7 @@ impl TrackedEntity {
             last_section_pos: AtomicCell::new(last_section_pos),
             pos_dirty: AtomicBool::new(false),
             pending_player_move: Mutex::new(None),
+            player_tier_anchors: Mutex::new(PlayerTierAnchors::default()),
             last_player_move_flush_tick: AtomicI64::new(i64::MIN),
             tick_count: AtomicU32::new(0),
             teleport_delay: AtomicU32::new(0),
@@ -599,6 +764,7 @@ impl TrackedEntity {
         world: &World,
         extra_vel: Option<(Bytes, Vector3<f64>)>,
         player_lod: &LodTierConfig,
+        crowd_lod: &CrowdLodConfig,
     ) -> Option<PlayerTickUpdate> {
         let player = self.entity.get_player()?;
         if !self.has_viewers() {
@@ -680,7 +846,7 @@ impl TrackedEntity {
         let mut sent_absolute = false;
         let mut emitted_move = false;
         let mut current_pos = entity.pos.load();
-        let mut sync_rot: Option<(f32, f32, f32, u8, bool)> = None;
+        let mut sync_rot: Option<(f32, f32, f32, u8, u8, u8, bool)> = None;
 
         if let Some(mut pending) = pending_move {
             let entity = self.entity.get_entity();
@@ -727,7 +893,7 @@ impl TrackedEntity {
                 };
                 let id = VarInt(self.entity_id);
                 let on_ground = pending.on_ground;
-                sync_rot = Some((yaw_f, pitch_f, head_f, head, on_ground));
+                sync_rot = Some((yaw_f, pitch_f, head_f, yaw, pitch, head, on_ground));
 
                 if pos_changed {
                     if let Some(delta) = relative {
@@ -822,7 +988,11 @@ impl TrackedEntity {
         if raw_packets.is_empty() {
             return None;
         }
-        let has_urgent = meta_bytes.is_some() || vel_bytes_saved.is_some() || sent_absolute;
+        let periodic_resync = ((world_age.max(0) as u64).wrapping_add(self.entity_id as u64))
+            .is_multiple_of(60);
+        let force_resync = periodic_resync && emitted_move;
+        let has_urgent =
+            meta_bytes.is_some() || vel_bytes_saved.is_some() || sent_absolute || force_resync;
         let half_tier_due = has_urgent
             || lod_tier_due(
                 world_age,
@@ -837,49 +1007,123 @@ impl TrackedEntity {
                 base_interval,
                 player_lod.quarter_interval_ticks,
             );
+        let crowd_tier_due = has_urgent
+            || (crowd_lod.enabled
+                && lod_tier_due(
+                    world_age,
+                    self.entity_id,
+                    base_interval,
+                    crowd_lod.crowd_interval_ticks,
+                ));
         let full = EncodedJavaBatch::from_raw(raw_packets);
-        let sync = if player_lod.enabled
-            && (half_tier_due || quarter_tier_due)
+        let mut half = None;
+        let mut quarter = None;
+        let mut crowd = None;
+        let mut sync = None;
+        if player_lod.enabled
             && emitted_move
-            && !sent_absolute
-            && let Some((yaw_f, pitch_f, head_f, head, on_ground)) = sync_rot
+            && let Some((yaw_f, pitch_f, head_f, yaw, pitch, head, on_ground)) = sync_rot
         {
-            let mut sync_raw = Vec::with_capacity(4);
-            if let Some(meta) = meta_bytes {
-                sync_raw.push(meta);
-            }
-            if let Some(vel) = vel_bytes_saved {
-                sync_raw.push(vel);
-            }
-            let id = VarInt(self.entity_id);
-            push_encoded_java_packet(
-                &mut sync_raw,
-                &CEntityPositionSync::new(
-                    id,
-                    current_pos,
-                    Vector3::new(0.0, 0.0, 0.0),
-                    yaw_f,
-                    pitch_f,
-                    head_f,
-                    on_ground,
-                ),
+            let q_now = (
+                encode_pos(current_pos.x),
+                encode_pos(current_pos.y),
+                encode_pos(current_pos.z),
             );
-            push_encoded_java_packet(&mut sync_raw, &CHeadRot::new(id, head));
-            if sync_raw.is_empty() {
-                None
+            let now_anchor = TierAnchor::from_quantized(q_now, yaw, pitch, head);
+            let mut anchors = self
+                .player_tier_anchors
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if sent_absolute || has_urgent {
+                if !sent_absolute {
+                    let mut sync_raw = Vec::with_capacity(4);
+                    if let Some(meta) = meta_bytes {
+                        sync_raw.push(meta);
+                    }
+                    if let Some(vel) = vel_bytes_saved {
+                        sync_raw.push(vel);
+                    }
+                    let id = VarInt(self.entity_id);
+                    push_encoded_java_packet(
+                        &mut sync_raw,
+                        &CEntityPositionSync::new(
+                            id,
+                            current_pos,
+                            Vector3::new(0.0, 0.0, 0.0),
+                            yaw_f,
+                            pitch_f,
+                            head_f,
+                            on_ground,
+                        ),
+                    );
+                    push_encoded_java_packet(&mut sync_raw, &CHeadRot::new(id, head));
+                    if !sync_raw.is_empty() {
+                        sync = Some(EncodedJavaBatch::from_raw(sync_raw));
+                    }
+                }
+                anchors.reset_all(now_anchor);
             } else {
-                Some(EncodedJavaBatch::from_raw(sync_raw))
+                if half_tier_due {
+                    half = encode_tier_delta_batch(
+                        self.entity_id,
+                        &mut anchors.half,
+                        current_pos,
+                        q_now,
+                        yaw_f,
+                        pitch_f,
+                        head_f,
+                        yaw,
+                        pitch,
+                        head,
+                        on_ground,
+                        true,
+                    );
+                }
+                if quarter_tier_due {
+                    quarter = encode_tier_delta_batch(
+                        self.entity_id,
+                        &mut anchors.quarter,
+                        current_pos,
+                        q_now,
+                        yaw_f,
+                        pitch_f,
+                        head_f,
+                        yaw,
+                        pitch,
+                        head,
+                        on_ground,
+                        false,
+                    );
+                }
+                if crowd_tier_due {
+                    crowd = encode_tier_delta_batch(
+                        self.entity_id,
+                        &mut anchors.crowd,
+                        current_pos,
+                        q_now,
+                        yaw_f,
+                        pitch_f,
+                        head_f,
+                        yaw,
+                        pitch,
+                        head,
+                        on_ground,
+                        false,
+                    );
+                }
             }
-        } else {
-            None
-        };
+        }
         Some(PlayerTickUpdate {
             tracked: Arc::clone(self),
             pos: current_pos,
             has_urgent,
             half_tier_due,
             quarter_tier_due,
+            crowd_tier_due,
             full,
+            half,
+            quarter,
+            crowd,
             sync,
         })
     }
@@ -2903,12 +3147,31 @@ impl EntityTracker {
     }
 
     #[inline]
+    fn compute_crowd_cutoffs(dists: &mut [f64], full_max: usize, half_max: usize) -> (f64, f64) {
+        if dists.len() <= full_max {
+            return (f64::INFINITY, f64::INFINITY);
+        }
+        let full_cutoff = *dists.select_nth_unstable_by(full_max, f64::total_cmp).1;
+        let half_idx = full_max.saturating_add(half_max);
+        let half_cutoff = if dists.len() > half_idx {
+            *dists[full_max..]
+                .select_nth_unstable_by(half_max, f64::total_cmp)
+                .1
+        } else {
+            f64::INFINITY
+        };
+        (full_cutoff, half_cutoff)
+    }
+
+    #[inline]
     fn select_player_tick_batch(
         upd: &PlayerTickUpdate,
         viewer_pos: Vector3<f64>,
         player_lod_enabled: bool,
         full_dist_sq: f64,
         half_dist_sq: f64,
+        crowd_full_cutoff_sq: f64,
+        crowd_half_cutoff_sq: f64,
     ) -> Option<&EncodedJavaBatch> {
         if !player_lod_enabled {
             return Some(&upd.full);
@@ -2916,12 +3179,30 @@ impl EntityTracker {
         let dx = viewer_pos.x - upd.pos.x;
         let dz = viewer_pos.z - upd.pos.z;
         let dist_sq = dx.mul_add(dx, dz * dz);
-        if dist_sq <= full_dist_sq {
+        if dist_sq <= full_dist_sq && dist_sq <= crowd_full_cutoff_sq {
             Some(&upd.full)
-        } else if dist_sq <= half_dist_sq {
-            (upd.has_urgent || upd.half_tier_due).then(|| upd.sync.as_ref().unwrap_or(&upd.full))
+        } else if dist_sq <= half_dist_sq && dist_sq <= crowd_half_cutoff_sq {
+            if upd.has_urgent {
+                Some(upd.sync.as_ref().unwrap_or(&upd.full))
+            } else if upd.half_tier_due {
+                upd.half.as_ref().or(upd.sync.as_ref())
+            } else {
+                None
+            }
+        } else if dist_sq > crowd_half_cutoff_sq {
+            if upd.has_urgent {
+                Some(upd.sync.as_ref().unwrap_or(&upd.full))
+            } else if upd.crowd_tier_due {
+                upd.crowd.as_ref().or(upd.sync.as_ref())
+            } else {
+                None
+            }
+        } else if upd.has_urgent {
+            Some(upd.sync.as_ref().unwrap_or(&upd.full))
+        } else if upd.quarter_tier_due {
+            upd.quarter.as_ref().or(upd.sync.as_ref())
         } else {
-            (upd.has_urgent || upd.quarter_tier_due).then(|| upd.sync.as_ref().unwrap_or(&upd.full))
+            None
         }
     }
 
@@ -2975,8 +3256,10 @@ impl EntityTracker {
     ) {
         let beetroot_cfg = pumpkin_config::beetroot::get();
         let player_lod = &beetroot_cfg.entity_lod.players;
+        let crowd_lod = &beetroot_cfg.entity_lod.crowd;
         let mob_lod = &beetroot_cfg.entity_lod.mobs;
         let player_lod_enabled = player_lod.enabled;
+        let crowd_lod_enabled = player_lod_enabled && crowd_lod.enabled;
         let full_dist_sq = player_lod.full_dist_sq();
         let half_dist_sq = player_lod.half_dist_sq();
         let players = world.players.load();
@@ -2992,7 +3275,7 @@ impl EntityTracker {
                     let entity_id = player.get_entity().entity_id;
                     let tracked = self.entity_map.get(&entity_id)?.value().clone();
                     let extra_vel = pending_velocities.get(&entity_id).cloned();
-                    tracked.take_player_java_updates(world, extra_vel, player_lod)
+                    tracked.take_player_java_updates(world, extra_vel, player_lod, crowd_lod)
                 })
                 .collect();
 
@@ -3031,6 +3314,24 @@ impl EntityTracker {
                             Vector3::default()
                         };
                         let viewer_slot = viewer.tracker_slot.load(Relaxed);
+                        let (crowd_full_cutoff_sq, crowd_half_cutoff_sq) =
+                            if crowd_lod_enabled && bit_updates.len() > crowd_lod.full_max_players {
+                                let mut dists = Vec::with_capacity(bit_updates.len());
+                                for (upd, bits) in &bit_updates {
+                                    if bitset_has(bits, viewer_slot) {
+                                        let dx = viewer_pos.x - upd.pos.x;
+                                        let dz = viewer_pos.z - upd.pos.z;
+                                        dists.push(dx.mul_add(dx, dz * dz));
+                                    }
+                                }
+                                Self::compute_crowd_cutoffs(
+                                    &mut dists,
+                                    crowd_lod.full_max_players,
+                                    crowd_lod.half_max_players,
+                                )
+                            } else {
+                                (f64::INFINITY, f64::INFINITY)
+                            };
                         let threshold = java.compression_threshold();
                         let can_batch = !java.has_packet_sent_handlers();
                         let mut buf: Vec<u8> = Vec::new();
@@ -3044,6 +3345,8 @@ impl EntityTracker {
                                 player_lod_enabled,
                                 full_dist_sq,
                                 half_dist_sq,
+                                crowd_full_cutoff_sq,
+                                crowd_half_cutoff_sq,
                             ) else {
                                 continue;
                             };
@@ -3087,6 +3390,30 @@ impl EntityTracker {
                         };
                         let viewer_id = viewer.gameprofile.id;
                         let viewer_slot = viewer.tracker_slot.load(Relaxed);
+                        let (crowd_full_cutoff_sq, crowd_half_cutoff_sq) = if crowd_lod_enabled
+                            && locked_updates.len() > crowd_lod.full_max_players
+                        {
+                            let mut dists = Vec::with_capacity(locked_updates.len());
+                            for (upd, seen_guard) in &locked_updates {
+                                let seen = if viewer_slot == usize::MAX {
+                                    seen_guard.map.contains_key(&viewer_id)
+                                } else {
+                                    seen_guard.has_bit(viewer_slot)
+                                };
+                                if seen {
+                                    let dx = viewer_pos.x - upd.pos.x;
+                                    let dz = viewer_pos.z - upd.pos.z;
+                                    dists.push(dx.mul_add(dx, dz * dz));
+                                }
+                            }
+                            Self::compute_crowd_cutoffs(
+                                &mut dists,
+                                crowd_lod.full_max_players,
+                                crowd_lod.half_max_players,
+                            )
+                        } else {
+                            (f64::INFINITY, f64::INFINITY)
+                        };
                         let threshold = java.compression_threshold();
                         let can_batch = !java.has_packet_sent_handlers();
                         let mut buf: Vec<u8> = Vec::new();
@@ -3105,6 +3432,8 @@ impl EntityTracker {
                                 player_lod_enabled,
                                 full_dist_sq,
                                 half_dist_sq,
+                                crowd_full_cutoff_sq,
+                                crowd_half_cutoff_sq,
                             ) else {
                                 continue;
                             };
@@ -3965,5 +4294,77 @@ mod tests {
             ]
         );
         Ok(())
+    }
+
+    #[test]
+    fn tier_delta_quantization_is_drift_free_across_multi_tick_tiers() {
+        let start = Vector3::new(100.1, 64.25, -50.3);
+        let q_start = (encode_pos(start.x), encode_pos(start.y), encode_pos(start.z));
+        let mut half_anchor = Some(TierAnchor::from_quantized(q_start, 0, 0, 0));
+        let mut quarter_anchor = Some(TierAnchor::from_quantized(q_start, 0, 0, 0));
+
+        let mut half_accum = q_start;
+        let mut quarter_accum = q_start;
+
+        let mut pos = start;
+        for step in 1..=20 {
+            pos.x += 0.13;
+            pos.y += 0.017;
+            pos.z -= 0.09;
+            let q_now = (encode_pos(pos.x), encode_pos(pos.y), encode_pos(pos.z));
+            let yaw = (step * 5) as u8;
+            let head = (step * 9) as u8;
+
+            if step % 2 == 0 {
+                match compute_tier_delta(half_anchor, q_now, yaw, 0, head, true) {
+                    TierDeltaChoice::Delta {
+                        delta: Some(d),
+                        body_rot_changed,
+                        head_changed,
+                    } => {
+                        assert!(body_rot_changed);
+                        assert!(head_changed);
+                        half_accum.0 += i64::from(d.x);
+                        half_accum.1 += i64::from(d.y);
+                        half_accum.2 += i64::from(d.z);
+                        half_anchor = Some(TierAnchor::from_quantized(q_now, yaw, 0, head));
+                    }
+                    other => panic!("expected half-tier relative delta, got {other:?}"),
+                }
+            }
+
+            if step % 4 == 0 {
+                match compute_tier_delta(quarter_anchor, q_now, yaw, 0, head, false) {
+                    TierDeltaChoice::Delta {
+                        delta: Some(d),
+                        body_rot_changed,
+                        head_changed,
+                    } => {
+                        assert!(body_rot_changed);
+                        assert!(!head_changed);
+                        quarter_accum.0 += i64::from(d.x);
+                        quarter_accum.1 += i64::from(d.y);
+                        quarter_accum.2 += i64::from(d.z);
+                        quarter_anchor = Some(TierAnchor::from_quantized(q_now, yaw, 0, head));
+                    }
+                    other => panic!("expected quarter-tier relative delta, got {other:?}"),
+                }
+            }
+        }
+
+        let q_final = (encode_pos(pos.x), encode_pos(pos.y), encode_pos(pos.z));
+        assert_eq!(half_accum, q_final);
+        assert_eq!(quarter_accum, q_final);
+
+        // Large jump (> 8 blocks) must fall back to Absolute sync.
+        let jumped = (
+            encode_pos(pos.x + 9.0),
+            encode_pos(pos.y),
+            encode_pos(pos.z),
+        );
+        assert_eq!(
+            compute_tier_delta(half_anchor, jumped, 0, 0, 0, true),
+            TierDeltaChoice::Absolute
+        );
     }
 }

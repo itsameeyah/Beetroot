@@ -48,6 +48,8 @@ pub struct BeetrootConfig {
     pub entity_lod: BeetrootEntityLodConfig,
     /// Distance-based entity AI activation range settings.
     pub entity_activation_range: EntityActivationRangeConfig,
+    /// Dynamic distance-based entity tick activation throttling settings.
+    pub dynamic_activation: DynamicActivationConfig,
     /// Natural mob spawning settings and per-category caps.
     pub spawning: BeetrootSpawningConfig,
 }
@@ -61,6 +63,9 @@ pub struct BeetrootNetworkingConfig {
     /// Soft cap in KiB for pending outbound bytes before new chunk batches are
     /// deferred for a slow client. `0` disables the cap.
     pub max_pending_chunk_kb: usize,
+    /// Global chunk send bandwidth cap in MB/s across all players. `0` disables
+    /// the cap.
+    pub max_chunk_send_mb_per_sec: usize,
     /// Whether tiny entity push velocity deltas should be suppressed.
     pub suppress_micro_push_velocity: bool,
 }
@@ -70,7 +75,32 @@ impl Default for BeetrootNetworkingConfig {
         Self {
             max_pending_movement_kb: 1024,
             max_pending_chunk_kb: 2048,
+            max_chunk_send_mb_per_sec: 35,
             suppress_micro_push_velocity: true,
+        }
+    }
+}
+
+/// Dynamic distance-based entity tick activation throttling settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DynamicActivationConfig {
+    /// Whether dynamic distance-based entity tick throttling is enabled.
+    pub enabled: bool,
+    /// Distance in blocks from the nearest player before tick throttling begins.
+    pub start_distance: u32,
+    /// Maximum tick interval in ticks for distant entities.
+    pub max_tick_freq: u64,
+    /// Divisor controlling how quickly tick intervals scale with distance.
+    pub activation_dist_mod: u32,
+}
+
+impl Default for DynamicActivationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            start_distance: 12,
+            max_tick_freq: 20,
+            activation_dist_mod: 7,
         }
     }
 }
@@ -143,6 +173,8 @@ pub struct BeetrootEntityLodConfig {
     pub players: LodTierConfig,
     /// LOD update intervals and chunk radii for mobs.
     pub mobs: LodTierConfig,
+    /// Adaptive crowd-density LOD settings for dense player gatherings.
+    pub crowd: CrowdLodConfig,
 }
 
 impl Default for BeetrootEntityLodConfig {
@@ -150,6 +182,32 @@ impl Default for BeetrootEntityLodConfig {
         Self {
             players: LodTierConfig::default_players(),
             mobs: LodTierConfig::default_mobs(),
+            crowd: CrowdLodConfig::default(),
+        }
+    }
+}
+
+/// Adaptive crowd-density LOD settings that cap how many nearby players receive
+/// full- or half-rate updates per viewer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CrowdLodConfig {
+    /// Whether adaptive crowd-density throttling is enabled.
+    pub enabled: bool,
+    /// Maximum number of nearest visible players updated at the full-rate tier.
+    pub full_max_players: usize,
+    /// Maximum number of additional visible players updated at the half-rate tier.
+    pub half_max_players: usize,
+    /// Update interval in ticks for players pushed into the crowd-throttled tier.
+    pub crowd_interval_ticks: u64,
+}
+
+impl Default for CrowdLodConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            full_max_players: 48,
+            half_max_players: 128,
+            crowd_interval_ticks: 10,
         }
     }
 }
@@ -249,7 +307,7 @@ impl Default for BeetrootSpawningConfig {
             per_player_mob_spawns: true,
             ticks_per_monster_spawns: 2,
             ticks_per_animal_spawns: 400,
-            max_spawn_chunks_per_tick: 2048,
+            max_spawn_chunks_per_tick: 512,
             mob_caps: MobCapsConfig::default(),
         }
     }
@@ -383,6 +441,7 @@ impl BeetrootConfig {
     /// Serializes this configuration into a cleanly commented, Paper-style YAML
     /// document suitable for writing to `beetroot.yml`.
     #[must_use]
+    #[expect(clippy::too_many_lines)]
     pub fn to_yaml(&self) -> String {
         let mut out = String::with_capacity(1536);
         out.push_str("# Beetroot Performance Configuration\n");
@@ -409,6 +468,12 @@ impl BeetrootConfig {
             "  max-pending-chunk-kb: {}",
             self.networking.max_pending_chunk_kb
         );
+        out.push_str("  # Global chunk send bandwidth cap in MB/s across all players (0 disables cap).\n");
+        let _ = writeln!(
+            out,
+            "  max-chunk-send-mb-per-sec: {}",
+            self.networking.max_chunk_send_mb_per_sec
+        );
         out.push_str("  # Skip sending tiny entity-push velocity deltas.\n");
         let _ = writeln!(
             out,
@@ -419,6 +484,23 @@ impl BeetrootConfig {
         out.push_str("entity-lod:\n");
         write_lod_tier(&mut out, "players", &self.entity_lod.players);
         write_lod_tier(&mut out, "mobs", &self.entity_lod.mobs);
+        out.push_str("  crowd:\n");
+        let _ = writeln!(out, "    enabled: {}", self.entity_lod.crowd.enabled);
+        let _ = writeln!(
+            out,
+            "    full-max-players: {}",
+            self.entity_lod.crowd.full_max_players
+        );
+        let _ = writeln!(
+            out,
+            "    half-max-players: {}",
+            self.entity_lod.crowd.half_max_players
+        );
+        let _ = writeln!(
+            out,
+            "    crowd-interval-ticks: {}",
+            self.entity_lod.crowd.crowd_interval_ticks
+        );
         out.push('\n');
 
         out.push_str("entity-activation-range:\n");
@@ -442,6 +524,24 @@ impl BeetrootConfig {
             out,
             "  wake-up-inactive-interval-ticks: {}\n",
             self.entity_activation_range.wake_up_inactive_interval_ticks
+        );
+
+        out.push_str("dynamic-activation:\n");
+        let _ = writeln!(out, "  enabled: {}", self.dynamic_activation.enabled);
+        let _ = writeln!(
+            out,
+            "  start-distance: {}",
+            self.dynamic_activation.start_distance
+        );
+        let _ = writeln!(
+            out,
+            "  max-tick-freq: {}",
+            self.dynamic_activation.max_tick_freq
+        );
+        let _ = writeln!(
+            out,
+            "  activation-dist-mod: {}\n",
+            self.dynamic_activation.activation_dist_mod
         );
 
         out.push_str("spawning:\n");
@@ -653,8 +753,12 @@ fn apply_setting(
             value,
             line_no,
         ),
+        ["entity-lod", "crowd"] => apply_crowd_lod(&mut cfg.entity_lod.crowd, key, value, line_no),
         ["entity-activation-range"] => {
             apply_entity_activation_range(&mut cfg.entity_activation_range, key, value, line_no)
+        }
+        ["dynamic-activation"] => {
+            apply_dynamic_activation(&mut cfg.dynamic_activation, key, value, line_no)
         }
         ["spawning"] => apply_spawning(&mut cfg.spawning, key, value, line_no),
         ["spawning", "mob-caps"] => apply_mob_cap(&mut cfg.spawning.mob_caps, key, value, line_no),
@@ -676,6 +780,10 @@ fn apply_networking(
         "max-pending-chunk-kb" => {
             cfg.max_pending_chunk_kb =
                 parse_int(value, "networking.max-pending-chunk-kb", line_no)?;
+        }
+        "max-chunk-send-mb-per-sec" => {
+            cfg.max_chunk_send_mb_per_sec =
+                parse_int(value, "networking.max-chunk-send-mb-per-sec", line_no)?;
         }
         "suppress-micro-push-velocity" => {
             cfg.suppress_micro_push_velocity =
@@ -705,6 +813,40 @@ fn apply_lod_tier(
         "half-chunks" => tier.half_chunks = parse_int(value, &full_key, line_no)?,
         "quarter-chunks" => tier.quarter_chunks = parse_int(value, &full_key, line_no)?,
         "hide-chunks" => tier.hide_chunks = parse_int(value, &full_key, line_no)?,
+        _ => {}
+    }
+    Ok(())
+}
+
+fn apply_crowd_lod(
+    cfg: &mut CrowdLodConfig,
+    key: &str,
+    value: &str,
+    line_no: usize,
+) -> Result<(), String> {
+    let full_key = format!("entity-lod.crowd.{key}");
+    match key {
+        "enabled" => cfg.enabled = parse_bool(value, &full_key, line_no)?,
+        "full-max-players" => cfg.full_max_players = parse_int(value, &full_key, line_no)?,
+        "half-max-players" => cfg.half_max_players = parse_int(value, &full_key, line_no)?,
+        "crowd-interval-ticks" => cfg.crowd_interval_ticks = parse_int(value, &full_key, line_no)?,
+        _ => {}
+    }
+    Ok(())
+}
+
+fn apply_dynamic_activation(
+    cfg: &mut DynamicActivationConfig,
+    key: &str,
+    value: &str,
+    line_no: usize,
+) -> Result<(), String> {
+    let full_key = format!("dynamic-activation.{key}");
+    match key {
+        "enabled" => cfg.enabled = parse_bool(value, &full_key, line_no)?,
+        "start-distance" => cfg.start_distance = parse_int(value, &full_key, line_no)?,
+        "max-tick-freq" => cfg.max_tick_freq = parse_int(value, &full_key, line_no)?,
+        "activation-dist-mod" => cfg.activation_dist_mod = parse_int(value, &full_key, line_no)?,
         _ => {}
     }
     Ok(())
@@ -806,6 +948,7 @@ unknown-top:
 networking:
   max-pending-movement-kb: "2048" # inline comment
   max_pending_chunk_kb: 4096
+  max-chunk-send-mb-per-sec: 50
   extra-flag: true
 
 entity-lod:
@@ -815,12 +958,23 @@ entity-lod:
   mobs:
     hide_chunks: 10
     unknown_field: 'hello # not a comment'
+  crowd:
+    enabled: false
+    full-max-players: 32
+    half_max_players: 96
+    crowd-interval-ticks: 12
 
 entity-activation-range:
   enabled: false
   monsters: 40
   flying_monsters: 36
   wake_up_inactive_interval_ticks: 40
+
+dynamic-activation:
+  enabled: false
+  start-distance: 16
+  max-tick-freq: 15
+  activation_dist_mod: 8
 
 spawning:
   per-player-mob-spawns: false
@@ -836,6 +990,7 @@ spawning:
         let default = BeetrootConfig::default();
         assert_eq!(cfg.networking.max_pending_movement_kb, 2048);
         assert_eq!(cfg.networking.max_pending_chunk_kb, 4096);
+        assert_eq!(cfg.networking.max_chunk_send_mb_per_sec, 50);
         assert_eq!(
             cfg.networking.suppress_micro_push_velocity,
             default.networking.suppress_micro_push_velocity
@@ -847,6 +1002,10 @@ spawning:
             default.entity_lod.players.half_chunks
         );
         assert_eq!(cfg.entity_lod.mobs.hide_chunks, 10);
+        assert!(!cfg.entity_lod.crowd.enabled);
+        assert_eq!(cfg.entity_lod.crowd.full_max_players, 32);
+        assert_eq!(cfg.entity_lod.crowd.half_max_players, 96);
+        assert_eq!(cfg.entity_lod.crowd.crowd_interval_ticks, 12);
         assert!(!cfg.entity_activation_range.enabled);
         assert_eq!(cfg.entity_activation_range.monsters, 40);
         assert_eq!(cfg.entity_activation_range.flying_monsters, 36);
@@ -858,6 +1017,11 @@ spawning:
             cfg.entity_activation_range.animals,
             default.entity_activation_range.animals
         );
+        assert!(!cfg.dynamic_activation.enabled);
+        assert_eq!(cfg.dynamic_activation.start_distance, 16);
+        assert_eq!(cfg.dynamic_activation.max_tick_freq, 15);
+        assert_eq!(cfg.dynamic_activation.activation_dist_mod, 8);
+        assert_eq!(default.spawning.max_spawn_chunks_per_tick, 512);
         assert!(!cfg.spawning.per_player_mob_spawns);
         assert_eq!(cfg.spawning.ticks_per_monster_spawns, 4);
         assert_eq!(cfg.spawning.ticks_per_animal_spawns, 200);
@@ -947,23 +1111,38 @@ spawning:
             networking: super::BeetrootNetworkingConfig {
                 max_pending_movement_kb: 512,
                 max_pending_chunk_kb: 1536,
+                max_chunk_send_mb_per_sec: 20,
                 ..super::BeetrootNetworkingConfig::default()
+            },
+            entity_lod: super::BeetrootEntityLodConfig {
+                crowd: super::CrowdLodConfig {
+                    full_max_players: 24,
+                    half_max_players: 64,
+                    crowd_interval_ticks: 15,
+                    ..super::CrowdLodConfig::default()
+                },
+                ..super::BeetrootEntityLodConfig::default()
             },
             entity_activation_range: super::EntityActivationRangeConfig {
                 monsters: 48,
                 wake_up_inactive_interval_ticks: 10,
                 ..super::EntityActivationRangeConfig::default()
             },
+            dynamic_activation: super::DynamicActivationConfig {
+                start_distance: 20,
+                max_tick_freq: 10,
+                activation_dist_mod: 5,
+                ..super::DynamicActivationConfig::default()
+            },
             spawning: super::BeetrootSpawningConfig {
                 ticks_per_monster_spawns: 5,
-                max_spawn_chunks_per_tick: 512,
+                max_spawn_chunks_per_tick: 256,
                 mob_caps: super::MobCapsConfig {
                     monster: 20,
                     ..super::MobCapsConfig::default()
                 },
                 ..super::BeetrootSpawningConfig::default()
             },
-            ..BeetrootConfig::default()
         };
         std::fs::write(&path, custom.to_yaml()).unwrap();
 

@@ -178,6 +178,7 @@ pub struct MobEntity {
     brain_memory_clear_requested: AtomicBool,
     brain_refresh_requested: AtomicBool,
     removal_cleanup_done: AtomicBool,
+    pub(crate) dab_ai_due: AtomicBool,
     pub position_target: AtomicCell<BlockPos>,
     pub position_target_range: AtomicI32,
     /// Set while a leash holds the home, so dropping the leash clears it.
@@ -386,6 +387,7 @@ impl MobEntity {
             brain_memory_clear_requested: AtomicBool::new(false),
             brain_refresh_requested: AtomicBool::new(false),
             removal_cleanup_done: AtomicBool::new(false),
+            dab_ai_due: AtomicBool::new(true),
             position_target: AtomicCell::new(BlockPos::ZERO),
             position_target_range: AtomicI32::new(-1),
             was_leashed: AtomicBool::new(false),
@@ -561,20 +563,26 @@ impl MobEntity {
         self.living_entity.no_action_time.fetch_add(1, Relaxed);
         let tick_count = self.living_entity.entity.tick_count.load(Relaxed);
         let entity_id = self.living_entity.entity.entity_id;
+        let ai_due = self.dab_ai_due.load(Relaxed);
 
-        self.process_navigation_updates();
+        if ai_due {
+            self.process_navigation_updates();
 
-        self.sensing
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .tick();
+            self.sensing
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .tick();
 
-        if (tick_count + entity_id) % 2 != 0 && tick_count > 1 {
+            if (tick_count + entity_id) % 2 != 0 && tick_count > 1 {
+                GoalSelector::tick_goals(&self.target_selector, mob, false);
+                GoalSelector::tick_goals(&self.goals_selector, mob, false);
+            } else {
+                GoalSelector::tick(&self.target_selector, mob);
+                GoalSelector::tick(&self.goals_selector, mob);
+            }
+        } else {
             GoalSelector::tick_goals(&self.target_selector, mob, false);
             GoalSelector::tick_goals(&self.goals_selector, mob, false);
-        } else {
-            GoalSelector::tick(&self.target_selector, mob);
-            GoalSelector::tick(&self.goals_selector, mob);
         }
 
         let navigation_target = {
@@ -582,7 +590,9 @@ impl MobEntity {
                 .navigator
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            self.apply_navigation_updates(&mut navigator);
+            if ai_due {
+                self.apply_navigation_updates(&mut navigator);
+            }
             if mob.ticks_navigation() {
                 navigator.tick(&self.living_entity)
             } else {
@@ -891,7 +901,12 @@ impl MobEntity {
 
     pub fn tick_brain(&self, mob: &dyn Mob) {
         let world = self.living_entity.entity.world.load_full();
-        if self.run_brain_callbacks(mob, &world, Brain::begin_tick) == BrainCallbackResult::Complete
+        let begin = if self.dab_ai_due.load(Relaxed) {
+            Brain::begin_tick
+        } else {
+            Brain::begin_tick_throttled
+        };
+        if self.run_brain_callbacks(mob, &world, begin) == BrainCallbackResult::Complete
             && self.brain_refresh_requested.swap(false, Ordering::AcqRel)
         {
             self.refresh_brain(mob);
@@ -1557,53 +1572,90 @@ impl MobEntity {
         None
     }
 
-    /// Paper-style Entity Activation Range (EAR) check.
+    /// Paper-style Entity Activation Range (EAR) + Pufferfish-style Dynamic Activation of Brains (DAB).
     ///
-    /// Returns `true` when this mob should run full AI, sensing, item pickup, and
-    /// entity pushing on this tick. Inactive mobs still tick age, despawn, and
-    /// gravity/travel so they never float or miss despawn checks.
+    /// Returns `true` when this mob should remain active (running navigation, controls,
+    /// item pickup, and entity pushing) on this tick, and updates `self.dab_ai_due` to
+    /// indicate whether full AI sensing/goal evaluation/brain sensors should run.
     #[must_use]
     pub fn is_activation_active(&self, mob: &dyn Mob) -> bool {
         let config = pumpkin_config::beetroot::get();
         let ear = &config.entity_activation_range;
-        if !ear.enabled {
+        let dab = &config.dynamic_activation;
+        if !ear.enabled && !dab.enabled {
+            self.dab_ai_due.store(true, Relaxed);
             return true;
         }
 
         let entity = &self.living_entity.entity;
 
-        // Always keep hurt, burning, mounted, riding, leashed, or boss mobs active.
+        // Always keep hurt, burning, mounted, riding, leashed, targeted-in-combat, or boss mobs active.
+        let has_active_target = self
+            .target
+            .try_lock()
+            .is_ok_and(|target| target.as_ref().is_some_and(|weak| weak.strong_count() > 0));
         if self.living_entity.hurt_cooldown.load(Relaxed) > 0
             || entity.fire_ticks.load(Relaxed) > 0
             || entity.has_passengers()
             || entity.has_vehicle()
             || entity.is_leashed()
+            || has_active_target
             || entity.entity_type == &EntityType::ENDER_DRAGON
             || entity.entity_type == &EntityType::WITHER
         {
+            self.dab_ai_due.store(true, Relaxed);
             return true;
         }
 
         let world = entity.world.load();
         // Preserve full behavior in empty/test worlds with no non-spectator players.
         if !world.has_any_non_spectator_player() {
+            self.dab_ai_due.store(true, Relaxed);
             return true;
         }
 
-        let range = activation_range_for_mob(mob, entity.entity_type, ear);
-        if range > 0 && world.has_non_spectator_player_within(entity.pos.load(), f64::from(range)) {
-            return true;
+        let ear_range = activation_range_for_mob(mob, entity.entity_type, ear);
+        let query_range = if ear.enabled {
+            f64::from(ear_range)
+        } else {
+            128.0
+        };
+        let nearest_sq = if query_range > 0.0 {
+            world.nearest_non_spectator_player_dist_sq(entity.pos.load(), query_range)
+        } else {
+            None
+        };
+
+        if ear.enabled && nearest_sq.is_none() {
+            let wake_up = ear.wake_up_inactive_interval_ticks > 0 && {
+                let age = entity.age.load(Relaxed).max(0) as u64;
+                let phase = age.wrapping_add(entity.entity_id as u64);
+                phase.is_multiple_of(ear.wake_up_inactive_interval_ticks)
+            };
+            self.dab_ai_due.store(wake_up, Relaxed);
+            return wake_up;
         }
 
-        if ear.wake_up_inactive_interval_ticks > 0 {
-            let age = entity.age.load(Relaxed).max(0) as u64;
-            let phase = age.wrapping_add(entity.entity_id as u64);
-            if phase.is_multiple_of(ear.wake_up_inactive_interval_ticks) {
-                return true;
+        let dab_due = if dab.enabled {
+            let start = f64::from(dab.start_distance);
+            let start_sq = start * start;
+            if nearest_sq.is_some_and(|dist_sq| dist_sq <= start_sq) {
+                true
+            } else {
+                let max_freq = dab.max_tick_freq.max(1);
+                let freq = nearest_sq.map_or(max_freq, |dist_sq| {
+                    let shift = dab.activation_dist_mod.min(31);
+                    ((dist_sq as u64) >> shift).clamp(1, max_freq)
+                });
+                let age = entity.age.load(Relaxed).max(0) as u64;
+                age <= 1 || age.wrapping_add(entity.entity_id as u64).is_multiple_of(freq)
             }
-        }
+        } else {
+            true
+        };
 
-        false
+        self.dab_ai_due.store(dab_due, Relaxed);
+        true
     }
 
     pub fn check_despawn(&self, mob: &dyn Mob) {

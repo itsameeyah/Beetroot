@@ -401,7 +401,7 @@ pub struct World {
     block_ticks_this_tick: std::sync::Mutex<BlockTicksThisTick>,
     /// A map of unsent block changes, keyed by block position.
     unsent_block_changes: std::sync::Mutex<FxHashMap<BlockPos, BlockStateId>>,
-    spawning_chunks: std::sync::Mutex<Vec<(Vector2<i32>, Arc<ChunkData>)>>,
+    spawning_chunks: std::sync::Mutex<Vec<Vector2<i32>>>,
     block_change_buffer: std::sync::Mutex<Vec<(BlockPos, BlockStateId)>>,
     /// Persisted vanilla POI storage for portals, test controllers, and other block POIs.
     pub portal_poi: std::sync::Mutex<portal::PortalPoiStorage>,
@@ -456,7 +456,8 @@ pub struct World {
     pub custom_data: std::sync::Mutex<NbtCompound>,
     /// Persistent custom data for block entities at specific positions
     pub custom_block_entity_data: DashMap<BlockPos, NbtCompound, FxBuildHasher>,
-    pub(crate) encoded_chunk_cache: DashMap<Vector2<i32>, crate::net::chunk_sender::EncodedChunk>,
+    pub(crate) encoded_chunk_cache:
+        DashMap<Vector2<i32>, crate::net::chunk_sender::EncodedChunk, FxBuildHasher>,
     /// Entity tracker responsible for tracking entity visibility and sending delta/status packets to watchers.
     pub entity_tracker: entity_tracker::EntityTracker,
 }
@@ -666,7 +667,7 @@ impl World {
             generation_retries: crossbeam::queue::SegQueue::new(),
             custom_data: std::sync::Mutex::new(custom_data),
             custom_block_entity_data: DashMap::default(),
-            encoded_chunk_cache: DashMap::new(),
+            encoded_chunk_cache: DashMap::with_hasher(FxBuildHasher),
             entity_tracker: entity_tracker::EntityTracker::new(),
         }
     }
@@ -1766,6 +1767,11 @@ impl World {
         let player_count = players.len();
 
         let t_players = std::time::Instant::now();
+        crate::net::chunk_sender::ChunkSender::pre_encode_unique_chunks(
+            self,
+            players.as_slice(),
+            256,
+        );
         players.par_iter().for_each(|player| {
             player.tick(server);
         });
@@ -1774,11 +1780,35 @@ impl World {
         let t_push = std::time::Instant::now();
         // Vanilla `ServerPlayer.pushEntities`: one player after another, not while frozen
         if server.tick_rate_manager.runs_normally() {
-            for player in players
-                .iter()
-                .filter(|player| !player.client.spawn_pending())
-            {
-                player.push_entities();
+            let entities_snapshot = self.entities.load();
+            let entities_ref: &Arc<Vec<Arc<dyn EntityBase>>> = &entities_snapshot;
+            let players_ref: &Arc<Vec<Arc<Player>>> = &players;
+            self.entity_index.ensure_fresh(entities_ref, players_ref);
+            if players.len() >= 32 {
+                let needs_push: Vec<bool> = players
+                    .par_iter()
+                    .map(|player| {
+                        !player.client.spawn_pending()
+                            && self.entity_index.has_push_candidate(
+                                entities_ref,
+                                players_ref,
+                                player.get_entity().bounding_box.load(),
+                                player.entity_id(),
+                            )
+                    })
+                    .collect();
+                for (player, should_push) in players.iter().zip(needs_push) {
+                    if should_push {
+                        player.push_entities();
+                    }
+                }
+            } else {
+                for player in players
+                    .iter()
+                    .filter(|player| !player.client.spawn_pending())
+                {
+                    player.push_entities();
+                }
             }
         }
         let push_elapsed = t_push.elapsed();
@@ -1984,10 +2014,7 @@ impl World {
             }
         }
         // Drained after all ticks, so changes (hopper -> chest) land in the same tick.
-        self.flush_block_entities(Self::active_block_entities(
-            &self.block_entities,
-            &active_chunks,
-        ));
+        self.flush_block_entities(self.dirty_active_block_entities(&active_chunks));
         if self.level.chunk_save_hook.load().is_none() {
             self.attach_level_hooks();
         }
@@ -2068,6 +2095,12 @@ impl World {
                 .should_plan(tickable.len());
         if plan_islands {
             let islands = (|| {
+                if tickable
+                    .iter()
+                    .any(|entity| entity_islands::has_global_tick_reach(entity.as_ref()))
+                {
+                    return None;
+                }
                 let mut passive_writes = Vec::new();
                 let observes_block_writes =
                     entity_islands::plugins_observe_passive_block_writes(plugins);
@@ -2641,48 +2674,122 @@ impl World {
             Vec::new()
         };
 
-        for &chunk_pos in active_chunks {
-            let Some(chunk) = self.level.loaded_chunks.get(&chunk_pos) else {
-                continue;
-            };
-            chunk.inhabited_time.fetch_add(1, Relaxed);
+        if active_chunks.len() >= 256 {
+            let active_list: Vec<Vector2<i32>> = active_chunks.iter().copied().collect();
+            let batches: Vec<_> = active_list
+                .par_chunks(256)
+                .map(|batch| {
+                    let mut local_rand = rng();
+                    let mut local_freeze = Vec::new();
+                    let mut local_precip = Vec::new();
+                    let mut local_thunder = Vec::new();
+                    let mut local_spawning = Vec::new();
+                    for &chunk_pos in batch {
+                        let Some(chunk) = self.level.loaded_chunks.get(&chunk_pos) else {
+                            continue;
+                        };
+                        chunk.inhabited_time.fetch_add(1, Relaxed);
 
-            if is_raining && is_thundering {
-                pending_thunder.push(chunk_pos);
-            } else if samples > 0 {
-                let min_x = chunk_pos.x << 4;
-                let min_z = chunk_pos.y << 4;
-                for _ in 0..samples {
-                    if rand_gen.random_range(0..48) == 0 {
-                        let rand_val = rand_gen.random::<i32>() >> 2;
-                        let x = min_x + (rand_val & 15);
-                        let z = min_z + ((rand_val >> 8) & 15);
-                        if is_raining {
-                            pending_precip.push(BlockPos::new(x, 0, z));
-                        } else {
-                            let below_y = chunk
-                                .heightmap
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .get(ChunkHeightmapType::MotionBlocking, x, z, self.min_y);
-                            if below_y >= self.dimension.min_y
-                                && below_y < max_y
-                                && chunk.section.get_block_absolute_y(
-                                    (x & 15) as usize,
-                                    below_y,
-                                    (z & 15) as usize,
-                                ) == Some(water_state_id)
-                            {
-                                pending_freeze.push(BlockPos::new(x, below_y, z));
+                        if is_raining && is_thundering {
+                            local_thunder.push(chunk_pos);
+                        } else if samples > 0 {
+                            let min_x = chunk_pos.x << 4;
+                            let min_z = chunk_pos.y << 4;
+                            for _ in 0..samples {
+                                if local_rand.random_range(0..48) == 0 {
+                                    let rand_val = local_rand.random::<i32>() >> 2;
+                                    let x = min_x + (rand_val & 15);
+                                    let z = min_z + ((rand_val >> 8) & 15);
+                                    if is_raining {
+                                        local_precip.push(BlockPos::new(x, 0, z));
+                                    } else {
+                                        let below_y = chunk
+                                            .heightmap
+                                            .lock()
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                            .get(
+                                                ChunkHeightmapType::MotionBlocking,
+                                                x,
+                                                z,
+                                                self.min_y,
+                                            );
+                                        if below_y >= self.dimension.min_y
+                                            && below_y < max_y
+                                            && chunk.section.get_block_absolute_y(
+                                                (x & 15) as usize,
+                                                below_y,
+                                                (z & 15) as usize,
+                                            ) == Some(water_state_id)
+                                        {
+                                            local_freeze.push(BlockPos::new(x, below_y, z));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if collect_spawning
+                            && chunk_in_border(chunk_pos)
+                            && is_near_spawning_player(chunk_pos)
+                        {
+                            local_spawning.push(chunk_pos);
+                        }
+                    }
+                    (local_freeze, local_precip, local_thunder, local_spawning)
+                })
+                .collect();
+            for (freeze, precip, thunder, spawning) in batches {
+                pending_freeze.extend(freeze);
+                pending_precip.extend(precip);
+                pending_thunder.extend(thunder);
+                spawning_chunks.extend(spawning);
+            }
+        } else {
+            for &chunk_pos in active_chunks {
+                let Some(chunk) = self.level.loaded_chunks.get(&chunk_pos) else {
+                    continue;
+                };
+                chunk.inhabited_time.fetch_add(1, Relaxed);
+
+                if is_raining && is_thundering {
+                    pending_thunder.push(chunk_pos);
+                } else if samples > 0 {
+                    let min_x = chunk_pos.x << 4;
+                    let min_z = chunk_pos.y << 4;
+                    for _ in 0..samples {
+                        if rand_gen.random_range(0..48) == 0 {
+                            let rand_val = rand_gen.random::<i32>() >> 2;
+                            let x = min_x + (rand_val & 15);
+                            let z = min_z + ((rand_val >> 8) & 15);
+                            if is_raining {
+                                pending_precip.push(BlockPos::new(x, 0, z));
+                            } else {
+                                let below_y = chunk
+                                    .heightmap
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .get(ChunkHeightmapType::MotionBlocking, x, z, self.min_y);
+                                if below_y >= self.dimension.min_y
+                                    && below_y < max_y
+                                    && chunk.section.get_block_absolute_y(
+                                        (x & 15) as usize,
+                                        below_y,
+                                        (z & 15) as usize,
+                                    ) == Some(water_state_id)
+                                {
+                                    pending_freeze.push(BlockPos::new(x, below_y, z));
+                                }
                             }
                         }
                     }
                 }
-            }
 
-            if collect_spawning && chunk_in_border(chunk_pos) && is_near_spawning_player(chunk_pos)
-            {
-                spawning_chunks.push((chunk_pos, Arc::clone(chunk.value())));
+                if collect_spawning
+                    && chunk_in_border(chunk_pos)
+                    && is_near_spawning_player(chunk_pos)
+                {
+                    spawning_chunks.push(chunk_pos);
+                }
             }
         }
 
@@ -2709,17 +2816,24 @@ impl World {
                     spawning_chunks.shuffle(&mut rand_gen);
                     &spawning_chunks[..]
                 };
-                for (pos, chunk) in to_spawn {
-                    spawn_for_chunk_with_snapshot(
-                        self,
-                        *pos,
-                        chunk,
-                        &spawn_state,
-                        &spawn_list,
-                        is_thundering,
-                        Some(active_chunks),
-                        Some(border_bounds),
-                    );
+                for &pos in to_spawn {
+                    let chunk = self
+                        .level
+                        .loaded_chunks
+                        .get(&pos)
+                        .map(|entry| Arc::clone(entry.value()));
+                    if let Some(chunk) = chunk {
+                        spawn_for_chunk_with_snapshot(
+                            self,
+                            pos,
+                            &chunk,
+                            &spawn_state,
+                            &spawn_list,
+                            is_thundering,
+                            Some(active_chunks),
+                            Some(border_bounds),
+                        );
+                    }
                 }
                 spawning_chunks.clear();
             }
@@ -6515,8 +6629,41 @@ impl World {
         snapshot
     }
 
+    fn dirty_active_block_entities(
+        &self,
+        active_chunks: &FxHashSet<Vector2<i32>>,
+    ) -> Vec<Arc<dyn BlockEntity>> {
+        let entities = &self.block_entities;
+        let mut snapshot = Vec::new();
+        if entities.len() < active_chunks.len() {
+            for chunk in entities {
+                if active_chunks.contains(chunk.key()) {
+                    for be in chunk.values() {
+                        if be.is_dirty() || be.is_comparator_dirty() {
+                            snapshot.push(Arc::clone(be));
+                        }
+                    }
+                }
+            }
+        } else {
+            for pos in active_chunks {
+                if let Some(chunk) = entities.get(pos) {
+                    for be in chunk.values() {
+                        if be.is_dirty() || be.is_comparator_dirty() {
+                            snapshot.push(Arc::clone(be));
+                        }
+                    }
+                }
+            }
+        }
+        snapshot
+    }
+
     /// Sends output-signal updates and persists dirty block entities changed this tick.
     fn flush_block_entities(self: &Arc<Self>, mut entities: Vec<Arc<dyn BlockEntity>>) {
+        if entities.is_empty() {
+            return;
+        }
         // A comparator callback can dirty another entity during this pass.
         for be in &entities {
             // Vanilla `BlockEntity.setChanged` -> `Level.updateNeighbourForOutputSignal`.
@@ -6531,6 +6678,13 @@ impl World {
             }
         }
         entities.retain(|be| be.is_dirty());
+        if entities.is_empty() {
+            return;
+        }
+        entities.sort_unstable_by_key(|be| {
+            let chunk_pos = be.get_position().chunk_position();
+            (chunk_pos.x, chunk_pos.y)
+        });
         for group in entities
             .chunk_by(|a, b| a.get_position().chunk_position() == b.get_position().chunk_position())
         {

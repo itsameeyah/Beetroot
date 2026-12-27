@@ -3860,11 +3860,17 @@ impl Player {
         };
 
         let view_distance = self.watched_section.load().view_distance;
+        let chunk_budget = (pumpkin_config::beetroot::get()
+            .networking
+            .max_chunk_send_mb_per_sec
+            > 0)
+            .then_some(&server.chunk_send_budget_bytes);
         let prepared_batch = if matches!(self.client.as_ref(), ClientPlatform::SimulatedPlayer(_))
             || self
                 .client
                 .java()
                 .is_some_and(crate::net::java::JavaClient::is_chunk_queue_congested)
+            || chunk_budget.is_some_and(|budget| budget.load(Ordering::Relaxed) <= 0)
         {
             None
         } else {
@@ -3893,7 +3899,13 @@ impl Player {
                         |_| crate::net::JavaCommit::default(),
                         |mut sender| {
                             sender.cancel_pending(&batch, current_epoch, &cancelled);
-                            sender.commit_batch(&batch, &encoded, &self.client, current_epoch)
+                            sender.commit_batch_with_budget(
+                                &batch,
+                                &encoded,
+                                &self.client,
+                                current_epoch,
+                                chunk_budget,
+                            )
                         },
                     );
                     self.pair_entities_in_chunks(&world, &commit.sent);

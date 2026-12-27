@@ -95,7 +95,7 @@ impl PlanningBudget {
 
 const MIN_PARALLEL_ENTITIES: usize = 16;
 const PLAYER_GRID_THRESHOLD: usize = 8;
-const SERIAL_PROBE_INTERVAL: u8 = 20;
+const SERIAL_PROBE_INTERVAL: u8 = 100;
 const PARALLEL_SHARE_DIVISOR: usize = 4;
 
 #[derive(Default)]
@@ -106,17 +106,21 @@ pub(in crate::world) struct Schedule {
 
 impl Schedule {
     pub(in crate::world) const fn should_plan(&mut self, entity_count: usize) -> bool {
-        if self.entity_count != entity_count {
+        let eighth = self.entity_count / 8;
+        let reset_threshold = if eighth > 32 { eighth } else { 32 };
+        if entity_count.abs_diff(self.entity_count) > reset_threshold {
             self.entity_count = entity_count;
             self.ticks_until_probe = 0;
         }
         if entity_count < MIN_PARALLEL_ENTITIES {
+            self.entity_count = entity_count;
             return false;
         }
         if self.ticks_until_probe > 0 {
             self.ticks_until_probe -= 1;
             return false;
         }
+        self.entity_count = entity_count;
         true
     }
 
@@ -300,6 +304,24 @@ fn changes_on_contact(block: &Block) -> bool {
         ]
         .iter()
         .any(|candidate| candidate.id == block.id)
+}
+
+/// Cheap check mirroring the global-reach conditions in [`EntityReach::of`] without running
+/// contact-block scans or collecting entity links.
+#[must_use]
+pub(in crate::world) fn has_global_tick_reach(entity: &dyn EntityBase) -> bool {
+    entity.cast_any().is::<WindChargeEntity>()
+        || entity
+            .get_mob()
+            .is_some_and(crate::entity::mob::Mob::has_global_tick_reach)
+        || entity
+            .cast_any()
+            .downcast_ref::<TNTEntity>()
+            .is_some_and(TNTEntity::is_about_to_explode)
+        || entity
+            .cast_any()
+            .downcast_ref::<AbstractMinecart>()
+            .is_some_and(AbstractMinecart::may_explode_next_tick)
 }
 
 pub enum EntityReach {
@@ -1413,24 +1435,24 @@ mod tests {
     }
 
     #[test]
-    fn serial_schedule_retries_after_twenty_ticks_or_a_count_change() {
+    fn serial_schedule_retries_after_interval_or_large_count_change() {
         let mut schedule = Schedule::default();
         assert!(!schedule.should_plan(1));
         assert!(schedule.should_plan(64));
         assert!(!schedule.record_plan(64));
-        for _ in 0..19 {
+        for _ in 0..usize::from(SERIAL_PROBE_INTERVAL - 1) {
             assert!(!schedule.should_plan(64));
         }
         assert!(schedule.should_plan(64));
         assert!(!schedule.record_plan(48));
-        assert!(!schedule.should_plan(64));
-        assert!(schedule.should_plan(65));
-        assert!(!schedule.record_plan(49));
+        // Small count jitter must not reset the serial probe backoff.
         assert!(!schedule.should_plan(65));
-        assert!(schedule.should_plan(66));
-        assert!(schedule.record_plan(32));
-        assert!(schedule.should_plan(66));
-        assert!(schedule.should_plan(66));
+        assert!(!schedule.should_plan(63));
+        // A change larger than max(entity_count / 8, 32) triggers an immediate re-probe.
+        assert!(schedule.should_plan(97));
+        assert!(!schedule.record_plan(73));
+        assert!(!schedule.should_plan(97));
+        // Dropping below MIN_PARALLEL_ENTITIES resets immediately.
         assert!(!schedule.should_plan(1));
         assert!(!schedule.should_plan(1));
         assert!(schedule.should_plan(65));

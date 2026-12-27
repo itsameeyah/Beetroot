@@ -62,20 +62,9 @@ impl CellRange {
     }
 }
 
-fn push_sorted(bucket: &mut Vec<usize>, slot: usize) {
-    if bucket.last().is_none_or(|&last| last < slot) {
-        bucket.push(slot);
-    } else {
-        let pos = bucket.partition_point(|&member| member < slot);
-        if bucket.get(pos) != Some(&slot) {
-            bucket.insert(pos, slot);
-        }
-    }
-}
-
-fn remove_sorted(bucket: &mut Vec<usize>, slot: usize) {
-    if let Ok(pos) = bucket.binary_search(&slot) {
-        bucket.remove(pos);
+fn remove_unordered(bucket: &mut Vec<usize>, slot: usize) {
+    if let Some(pos) = bucket.iter().position(|&member| member == slot) {
+        bucket.swap_remove(pos);
     }
 }
 
@@ -92,7 +81,7 @@ fn update_cell_membership(
                 if !nxt.contains(cell)
                     && let Some(members) = cells.get_mut(&cell)
                 {
-                    remove_sorted(members, slot);
+                    remove_unordered(members, slot);
                     if members.is_empty() {
                         cells.remove(&cell);
                     }
@@ -100,25 +89,25 @@ fn update_cell_membership(
             }
             for cell in nxt.cells() {
                 if !prev.contains(cell) {
-                    push_sorted(cells.entry(cell).or_default(), slot);
+                    cells.entry(cell).or_default().push(slot);
                 }
             }
         }
         (Some(prev), None) => {
             for cell in prev.cells() {
                 if let Some(members) = cells.get_mut(&cell) {
-                    remove_sorted(members, slot);
+                    remove_unordered(members, slot);
                     if members.is_empty() {
                         cells.remove(&cell);
                     }
                 }
             }
-            push_sorted(oversized, slot);
+            oversized.push(slot);
         }
         (None, Some(nxt)) => {
-            remove_sorted(oversized, slot);
+            remove_unordered(oversized, slot);
             for cell in nxt.cells() {
-                push_sorted(cells.entry(cell).or_default(), slot);
+                cells.entry(cell).or_default().push(slot);
             }
         }
         (None, None) => {}
@@ -148,6 +137,7 @@ impl Index {
     }
 
     fn rebuild(&mut self, registry: &Arc<Registry>) {
+        let len = registry.len();
         self.slots.clear();
         self.uuids.clear();
         self.ranges.clear();
@@ -157,6 +147,11 @@ impl Index {
         self.bounds.clear();
         self.listeners.clear();
         self.parts.clear();
+        self.slots.reserve(len);
+        self.uuids.reserve(len);
+        self.ranges.reserve(len);
+        self.bounds.reserve(len);
+        self.types.reserve(len);
         for (slot, registered) in registry.iter().enumerate() {
             let entity = registered.get_entity();
             self.slots.insert(entity.entity_id, slot);
@@ -185,10 +180,10 @@ impl Index {
     fn insert(&mut self, slot: usize, range: Option<CellRange>) {
         if let Some(range) = range {
             for cell in range.cells() {
-                push_sorted(self.cells.entry(cell).or_default(), slot);
+                self.cells.entry(cell).or_default().push(slot);
             }
         } else {
-            push_sorted(&mut self.oversized, slot);
+            self.oversized.push(slot);
         }
     }
 
@@ -265,12 +260,54 @@ impl Index {
                 }
             }
         }
-        // Individual cell buckets and `oversized` are kept strictly sorted and unique.
-        if (cell_hits > 1 || (has_oversized && cell_hits > 0)) && slots.len() > 1 {
-            // Keep the registry order, including entities spanning several cells.
+        // Buckets are unordered for O(1) push/swap_remove, so always sort to preserve
+        // registry order and dedup when entities may span multiple buckets.
+        if slots.len() > 1 {
             slots.sort_unstable();
-            slots.dedup();
+            if cell_hits > 1 || (has_oversized && cell_hits > 0) {
+                slots.dedup();
+            }
         }
+    }
+
+    fn has_other_intersecting(
+        &self,
+        registry: &Arc<Registry>,
+        area: &BoundingBox,
+        self_id: i32,
+    ) -> bool {
+        let matches_slot = |slot: usize| {
+            self.intersects(slot, area)
+                && registry
+                    .get(slot)
+                    .is_some_and(|entity| entity.get_entity().entity_id != self_id)
+        };
+        if let Some(range) = CellRange::of(area) {
+            if self.oversized.iter().copied().any(matches_slot) {
+                return true;
+            }
+            if range.count() <= self.cells.len() as u64 {
+                for cell in range.cells() {
+                    if let Some(members) = self.cells.get(&cell)
+                        && members.iter().copied().any(matches_slot)
+                    {
+                        return true;
+                    }
+                }
+            } else {
+                for (&cell, members) in &self.cells {
+                    if range.contains(cell) && members.iter().copied().any(matches_slot) {
+                        return true;
+                    }
+                }
+            }
+        } else if (0..self.types.len()).any(matches_slot) {
+            return true;
+        }
+        self.parts.iter().filter_map(Weak::upgrade).any(|part| {
+            let entity = part.get_entity();
+            entity.entity_id != self_id && entity.bounding_box.load().intersects(area)
+        })
     }
 }
 
@@ -291,12 +328,17 @@ impl PlayerIndex {
     }
 
     fn rebuild(&mut self, registry: &Arc<PlayerRegistry>) {
+        let len = registry.len();
         self.slots.clear();
         self.uuids.clear();
         self.ranges.clear();
         self.cells.clear();
         self.oversized.clear();
         self.bounds.clear();
+        self.slots.reserve(len);
+        self.uuids.reserve(len);
+        self.ranges.reserve(len);
+        self.bounds.reserve(len);
         for (slot, player) in registry.iter().enumerate() {
             let entity = player.get_entity();
             self.slots.insert(entity.entity_id, slot);
@@ -313,10 +355,10 @@ impl PlayerIndex {
     fn insert(&mut self, slot: usize, range: Option<CellRange>) {
         if let Some(range) = range {
             for cell in range.cells() {
-                push_sorted(self.cells.entry(cell).or_default(), slot);
+                self.cells.entry(cell).or_default().push(slot);
             }
         } else {
-            push_sorted(&mut self.oversized, slot);
+            self.oversized.push(slot);
         }
     }
 
@@ -371,10 +413,50 @@ impl PlayerIndex {
                 }
             }
         }
-        // Individual cell buckets and `oversized` are kept strictly sorted and unique.
-        if (cell_hits > 1 || (has_oversized && cell_hits > 0)) && slots.len() > 1 {
+        // Buckets are unordered for O(1) push/swap_remove, so always sort to preserve
+        // registry order and dedup when players may span multiple buckets.
+        if slots.len() > 1 {
             slots.sort_unstable();
-            slots.dedup();
+            if cell_hits > 1 || (has_oversized && cell_hits > 0) {
+                slots.dedup();
+            }
+        }
+    }
+
+    fn has_other_intersecting(
+        &self,
+        registry: &Arc<PlayerRegistry>,
+        area: &BoundingBox,
+        self_id: i32,
+    ) -> bool {
+        let matches_slot = |slot: usize| {
+            self.intersects(slot, area)
+                && registry
+                    .get(slot)
+                    .is_some_and(|player| player.entity_id() != self_id)
+        };
+        if let Some(range) = CellRange::of(area) {
+            if self.oversized.iter().copied().any(matches_slot) {
+                return true;
+            }
+            if range.count() <= self.cells.len() as u64 {
+                for cell in range.cells() {
+                    if let Some(members) = self.cells.get(&cell)
+                        && members.iter().copied().any(matches_slot)
+                    {
+                        return true;
+                    }
+                }
+            } else {
+                for (&cell, members) in &self.cells {
+                    if range.contains(cell) && members.iter().copied().any(matches_slot) {
+                        return true;
+                    }
+                }
+            }
+            false
+        } else {
+            (0..self.bounds.len()).any(matches_slot)
         }
     }
 }
@@ -477,6 +559,58 @@ impl EntityIndex {
             uuid,
         })
     }
+    /// Rebuilds the entity and player spatial indices once up front if either is stale.
+    pub fn ensure_fresh(&self, entities: &Arc<Registry>, players: &Arc<PlayerRegistry>) {
+        let entities_fresh = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .matches(entities);
+        if !entities_fresh {
+            let mut index = self
+                .inner
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !index.matches(entities) {
+                index.rebuild(entities);
+            }
+        }
+        let players_fresh = self
+            .players
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .matches(players);
+        if !players_fresh {
+            let mut index = self
+                .players
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !index.matches(players) {
+                index.rebuild(players);
+            }
+        }
+    }
+
+    /// Read-only zero-allocation broad-phase check returning `true` on the first intersecting
+    /// entity, multipart sub-entity, or player whose `entity_id != self_id`.
+    #[must_use]
+    pub fn has_push_candidate(
+        &self,
+        entities: &Arc<Registry>,
+        players: &Arc<PlayerRegistry>,
+        bb: BoundingBox,
+        self_id: i32,
+    ) -> bool {
+        if self.with_index(entities, |index| {
+            index.has_other_intersecting(entities, &bb, self_id)
+        }) {
+            return true;
+        }
+        self.with_players(players, |index| {
+            index.has_other_intersecting(players, &bb, self_id)
+        })
+    }
+
     fn with_index<T>(&self, registry: &Arc<Registry>, query: impl FnOnce(&Index) -> T) -> T {
         let index = self
             .inner

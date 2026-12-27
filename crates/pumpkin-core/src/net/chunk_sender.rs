@@ -5,7 +5,7 @@ use rayon::prelude::*;
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use std::collections::VecDeque;
 use std::num::NonZero;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Weak};
 use tracing::warn;
 
@@ -685,10 +685,108 @@ impl ChunkSender {
         output
     }
 
+    fn encode_chunk_data(
+        candidate: &PreparedChunk,
+        loaded_chunks: &Arc<DashMap<Vector2<i32>, SyncChunk, FxBuildHasher>>,
+        biome_zoom_seed: i64,
+        has_skylight: bool,
+    ) -> Option<EncodedChunk> {
+        let pos = candidate.position;
+        let chunk = &candidate.chunk;
+        let mut chunk_buf = Vec::with_capacity(32 * 1024);
+        let biomes = CachedChunkBiomeResolver::new(chunk, loaded_chunks, biome_zoom_seed)
+            .fill_sections();
+        let packet = CChunkData::new(chunk, &biomes, has_skylight);
+        JavaClient::write_packet(&packet, &mut chunk_buf).ok()?;
+        if chunk_buf.capacity() > chunk_buf.len() + 4096 {
+            chunk_buf.shrink_to_fit();
+        }
+        Some(EncodedChunk::new(pos, Bytes::from(chunk_buf), chunk))
+    }
+
+    pub fn pre_encode_unique_chunks(
+        world: &crate::world::World,
+        players: &[Arc<crate::entity::player::Player>],
+        max_unique_chunks: usize,
+    ) {
+        if max_unique_chunks == 0 || players.is_empty() {
+            return;
+        }
+        let loaded_chunks = &world.level.loaded_chunks;
+        let cache = &world.encoded_chunk_cache;
+        let mut seen = FxHashSet::default();
+        let mut to_encode = Vec::with_capacity(max_unique_chunks.min(64));
+
+        'outer: for player in players {
+            if player
+                .client
+                .java()
+                .is_none_or(JavaClient::is_chunk_queue_congested)
+            {
+                continue;
+            }
+            let Ok(sender) = player.chunk_sender.try_lock() else {
+                continue;
+            };
+            if sender.pending_chunks.is_empty() || sender.in_flight_batches >= sender.max_in_flight {
+                continue;
+            }
+            let max_batch = sender.desired_rate.max(1.0);
+            let projected_quota = (sender.send_quota + sender.desired_rate).min(max_batch);
+            if projected_quota < 1.0 {
+                continue;
+            }
+            let player_limit = projected_quota.floor() as usize;
+            let mut added_for_player = 0usize;
+
+            for &pos in &sender.pending_chunks {
+                if to_encode.len() >= max_unique_chunks {
+                    break 'outer;
+                }
+                if added_for_player >= player_limit {
+                    break;
+                }
+                if !seen.insert(pos) {
+                    continue;
+                }
+                let Some(chunk) = loaded_chunks.get(&pos).map(|entry| entry.value().clone()) else {
+                    continue;
+                };
+                let candidate = PreparedChunk {
+                    position: pos,
+                    chunk,
+                };
+                if cache
+                    .get(&pos)
+                    .is_some_and(|cached| cached.is_fresh_for(&candidate))
+                {
+                    continue;
+                }
+                to_encode.push(candidate);
+                added_for_player += 1;
+            }
+        }
+
+        if to_encode.is_empty() {
+            return;
+        }
+
+        let biome_zoom_seed = world.level.biome_zoom_seed();
+        let has_skylight = world.level.world_gen.load().dimension().has_skylight;
+
+        to_encode.par_iter().for_each(|candidate| {
+            if let Some(encoded) =
+                Self::encode_chunk_data(candidate, loaded_chunks, biome_zoom_seed, has_skylight)
+            {
+                cache.insert(encoded.position, encoded);
+            }
+        });
+    }
+
     #[must_use]
     pub fn encode_batch_shared(
         batch: &PreparedBatch,
-        cache: &dashmap::DashMap<Vector2<i32>, EncodedChunk>,
+        cache: &DashMap<Vector2<i32>, EncodedChunk, FxBuildHasher>,
     ) -> Vec<EncodedChunk> {
         let mut output = Vec::with_capacity(batch.chunks.len());
         let mut misses = Vec::new();
@@ -707,27 +805,20 @@ impl ChunkSender {
             return output;
         }
 
-        let encode_candidate = |candidate: &PreparedChunk| -> Option<EncodedChunk> {
-            let pos = candidate.position;
-            let chunk = &candidate.chunk;
-            let mut chunk_buf = Vec::with_capacity(32 * 1024);
-            let biomes = CachedChunkBiomeResolver::new(
-                chunk,
-                &batch.loaded_chunks,
-                batch.biome_zoom_seed,
-            )
-            .fill_sections();
-            let packet = CChunkData::new(chunk, &biomes, batch.has_skylight);
-            JavaClient::write_packet(&packet, &mut chunk_buf).ok()?;
-
-            let encoded = EncodedChunk::new(pos, Bytes::from(chunk_buf), chunk);
-            cache.insert(pos, encoded.clone());
-            Some(encoded)
-        };
-
         let encoded_misses: Vec<(usize, Option<EncodedChunk>)> = misses
             .into_iter()
-            .map(|idx| (idx, encode_candidate(&batch.chunks[idx])))
+            .map(|idx| {
+                let encoded = Self::encode_chunk_data(
+                    &batch.chunks[idx],
+                    &batch.loaded_chunks,
+                    batch.biome_zoom_seed,
+                    batch.has_skylight,
+                );
+                if let Some(ref entry) = encoded {
+                    cache.insert(entry.position, entry.clone());
+                }
+                (idx, encoded)
+            })
             .collect();
 
         let mut merged = Vec::with_capacity(output.len() + encoded_misses.len());
@@ -768,6 +859,17 @@ impl ChunkSender {
         client: &ClientPlatform,
         current_epoch: u32,
     ) -> JavaCommit {
+        self.commit_batch_with_budget(batch, encoded_chunks, client, current_epoch, None)
+    }
+
+    pub fn commit_batch_with_budget(
+        &mut self,
+        batch: &PreparedBatch,
+        encoded_chunks: &[EncodedChunk],
+        client: &ClientPlatform,
+        current_epoch: u32,
+        chunk_budget: Option<&AtomicI64>,
+    ) -> JavaCommit {
         let mut commit = JavaCommit::default();
         if current_epoch != batch.epoch_snapshot {
             return commit;
@@ -775,6 +877,10 @@ impl ChunkSender {
 
         self.settle_unencoded(batch, encoded_chunks);
         if encoded_chunks.is_empty() {
+            return commit;
+        }
+
+        if chunk_budget.is_some_and(|budget| budget.load(Ordering::Relaxed) <= 0) {
             return commit;
         }
 
@@ -791,9 +897,21 @@ impl ChunkSender {
         };
 
         for chunk in encoded_chunks {
+            let queued_so_far = commit.sent.len() + commit.awaiting.len();
+            if let Some(budget) = chunk_budget
+                && queued_so_far > 0
+                && budget.load(Ordering::Relaxed) <= 0
+            {
+                break;
+            }
             if !self.pending_chunks.remove(&chunk.position) {
                 continue;
             }
+            let cost = chunk
+                .pre_framed
+                .load()
+                .as_ref()
+                .map_or(chunk.payload.len(), |p| p.frame.len()) as i64;
 
             let enqueued = match client {
                 ClientPlatform::Java(java_client) => java_client.try_enqueue_chunk_packet_tracked(
@@ -809,6 +927,9 @@ impl ChunkSender {
             };
             match enqueued {
                 Enqueued::Queued => {
+                    if let Some(budget) = chunk_budget {
+                        budget.fetch_sub(cost, Ordering::Relaxed);
+                    }
                     self.encode_failures.remove(&chunk.position);
                     // This copy reaches the client, whatever an earlier tracked one does.
                     self.awaiting_delivery.remove(&chunk.position);
@@ -816,6 +937,9 @@ impl ChunkSender {
                     commit.sent.push(chunk.position);
                 }
                 Enqueued::Tracked(written) => {
+                    if let Some(budget) = chunk_budget {
+                        budget.fetch_sub(cost, Ordering::Relaxed);
+                    }
                     let delivery_token = self.begin_delivery(chunk.position);
                     commit.awaiting.push(JavaDelivery {
                         position: chunk.position,

@@ -33,6 +33,12 @@ const DEPENDENCY_GC_INTERVAL: Duration = Duration::from_secs(2);
 /// Minimum interval between full `io_queue` re-sorts when only level ticks arrive.
 const IO_QUEUE_SORT_INTERVAL: Duration = Duration::from_millis(250);
 
+/// When `io_queue` exceeds this size, slow full re-sorts to avoid stalling the scheduler thread.
+const IO_QUEUE_LARGE_THRESHOLD: usize = 32_768;
+
+/// Re-sort cooldown applied once `io_queue.len() > IO_QUEUE_LARGE_THRESHOLD`.
+const IO_QUEUE_LARGE_SORT_INTERVAL: Duration = Duration::from_secs(2);
+
 /// When `last_level` exceeds this many chunks (roughly >35 spread-out players at vd=10),
 /// switch to spatial-patch scheduling so the worker pool amortizes 11x11 generation pyramids
 /// over 13x13 playable patches instead of stalling in 1-chunk-wide `r=0` tunnels across 100 players.
@@ -147,6 +153,8 @@ pub struct GenerationSchedule {
     last_io_sort: Instant,
     /// A level change lowered a target stage, so some dependencies may no longer be needed.
     dependency_gc_pending: bool,
+    /// Set when tickets are removed or chunks finish/unload so periodic GC skips idle work.
+    gc_dirty: bool,
     last_dependency_gc: Instant,
     recv_chunk: crossbeam::channel::Receiver<(ChunkPos, RecvChunk)>,
     io_read: tokio::sync::mpsc::Sender<Vec<ChunkPos>>,
@@ -263,6 +271,7 @@ impl GenerationSchedule {
                     io_queue_dirty: false,
                     last_io_sort: Instant::now(),
                     dependency_gc_pending: false,
+                    gc_dirty: false,
                     last_dependency_gc: Instant::now(),
                     recv_chunk,
                     io_read: send_read_io,
@@ -833,8 +842,11 @@ impl GenerationSchedule {
         let mut recompute_min = false;
         for (pos, level) in new_level.1 {
             if level >= ChunkLoading::MAX_LEVEL {
-                if self.last_level.remove(&pos) == Some(self.min_active_level) {
-                    recompute_min = true;
+                if let Some(removed) = self.last_level.remove(&pos) {
+                    self.gc_dirty = true;
+                    if removed == self.min_active_level {
+                        recompute_min = true;
+                    }
                 }
             } else {
                 if level < self.min_active_level {
@@ -873,6 +885,7 @@ impl GenerationSchedule {
             debug_assert_eq!(holder.target_stage, old_stage);
             if new_stage < old_stage {
                 self.dependency_gc_pending = true;
+                self.gc_dirty = true;
             }
             holder.target_stage = new_stage;
             if holder.refused {
@@ -1154,6 +1167,7 @@ impl GenerationSchedule {
 
     fn garbage_collect_dependencies(&mut self) {
         self.dependency_gc_pending = false;
+        self.gc_dirty = false;
         self.last_dependency_gc = Instant::now();
         self.recompute_dependency_stages();
 
@@ -1259,6 +1273,7 @@ impl GenerationSchedule {
                 self.unpublish_chunk(pos);
                 holder.public = false;
             }
+            self.gc_dirty = true;
             drop(finishing);
 
             if let Some(chunk) = holder.chunk {
@@ -1517,6 +1532,7 @@ impl GenerationSchedule {
                             );
                         }
                         holder.public = true;
+                        self.gc_dirty = true;
                         trace!(
                             "Notifying players: chunk {:?} loaded from disk (Full status)",
                             pos
@@ -1586,6 +1602,7 @@ impl GenerationSchedule {
 
                                 let was_public = holder.public;
                                 self.apply_lighting_override(&chunk);
+                                self.gc_dirty = true;
                                 let public_chunk = chunk.clone();
                                 if was_public {
                                     self.publish_chunk(new_pos, public_chunk);
@@ -1936,9 +1953,7 @@ impl GenerationSchedule {
             // This must run even when the queue is empty: `garbage_collect_dependencies`
             // is what puts stale dependency holders into the queue in the first place.
             if self.last_unload.elapsed() >= std::time::Duration::from_secs(1) {
-                if self.dependency_gc_pending
-                    || self.last_dependency_gc.elapsed() >= std::time::Duration::from_secs(2)
-                {
+                if self.gc_dirty && self.last_dependency_gc.elapsed() >= DEPENDENCY_GC_INTERVAL {
                     let t_gc = Instant::now();
                     self.garbage_collect_dependencies();
                     prof_gc_calls += 1;
@@ -1970,11 +1985,17 @@ impl GenerationSchedule {
             }
 
             // 3. Re-sort if world state changed or new tasks added
+            let io_sort_interval = if self.io_queue.len() > IO_QUEUE_LARGE_THRESHOLD {
+                IO_QUEUE_LARGE_SORT_INTERVAL
+            } else {
+                IO_QUEUE_SORT_INTERVAL
+            };
             let rotated = self.maybe_rotate_focus();
             let sort_io = rotated
                 || (self.io_queue_dirty
-                    && (self.last_io_sort.elapsed() >= IO_QUEUE_SORT_INTERVAL
-                        || !self.last_high_priority.is_empty()));
+                    && (self.last_io_sort.elapsed() >= io_sort_interval
+                        || (self.io_queue.len() <= IO_QUEUE_LARGE_THRESHOLD
+                            && !self.last_high_priority.is_empty())));
             if self.queue_dirty || sort_io {
                 let t_s = Instant::now();
                 self.sort_queue(sort_io);

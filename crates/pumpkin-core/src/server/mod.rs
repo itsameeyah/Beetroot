@@ -188,6 +188,8 @@ pub struct Server {
     pub aggregated_tick_times_nanos: AtomicI64,
     /// Total number of ticks processed by the server
     pub tick_count: AtomicI32,
+    /// Remaining global chunk-send byte budget for the current tick.
+    pub chunk_send_budget_bytes: AtomicI64,
     /// Owns the server-wide tick profiling session used by `/debug`.
     pub(crate) debug_profiler: debug_profiler::DebugProfiler,
     /// The metrics recording session driven by `/perf`
@@ -453,6 +455,7 @@ impl Server {
             tick_times_nanos: std::sync::Mutex::new([0; 100]),
             aggregated_tick_times_nanos: AtomicI64::new(0),
             tick_count: AtomicI32::new(0),
+            chunk_send_budget_bytes: AtomicI64::new(0),
             debug_profiler: debug_profiler::DebugProfiler::new(),
             perf_profiler: perf_profiler::PerfProfiler::default(),
             tasks: TaskTracker::new(),
@@ -2026,6 +2029,16 @@ impl Server {
     /// Main server tick method. This now handles both player/network ticking (which always runs)
     /// and world/game logic ticking (which is affected by freeze state).
     pub fn tick(self: &Arc<Self>) {
+        let max_mb_per_sec = pumpkin_config::beetroot::get()
+            .networking
+            .max_chunk_send_mb_per_sec;
+        let budget_bytes = if max_mb_per_sec > 0 {
+            (max_mb_per_sec.saturating_mul(1_000_000) / 20) as i64
+        } else {
+            i64::MAX
+        };
+        self.chunk_send_budget_bytes
+            .store(budget_bytes, Ordering::Relaxed);
         self.simulation_pool.install(|| {
             // Do not flush mid-tick; `Flush` is `flushChannel`.
             let suspended = self.suspend_player_flushes();
