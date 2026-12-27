@@ -165,7 +165,7 @@ use pumpkin_world::{
     tick::{TickPriority, order},
 };
 pub use pumpkin_world::{world::BlockFlags, world_info::LevelData};
-use rand::rng;
+use rand::{RngExt, rng};
 use rand::seq::{IndexedRandom, SliceRandom};
 use scoreboard::Scoreboard;
 use time::LevelTime;
@@ -374,6 +374,8 @@ pub struct World {
     pub scoreboard: Arc<std::sync::Mutex<Scoreboard>>,
     /// Lock-free mirror of whether the shared `scoreboard` currently has any teams.
     scoreboard_has_teams: Arc<std::sync::atomic::AtomicBool>,
+    /// Lock-free handle to the server's tracked scoreboard criteria, or `None` for detached worlds.
+    tracked_criteria: Option<Arc<scoreboard::TrackedCriteria>>,
     /// The world's worldborder, defining the playable area and controlling its expansion or contraction.
     pub worldborder: std::sync::Mutex<Worldborder>,
     /// The world's time, including counting ticks for weather, time cycles, and statistics.
@@ -540,6 +542,7 @@ impl World {
     }
 
     #[must_use]
+    #[expect(clippy::too_many_lines)]
     pub fn load(
         level: Arc<Level>,
         level_info: Arc<ArcSwap<LevelData>>,
@@ -557,10 +560,16 @@ impl World {
         let poi_chunk_receiver = level.chunk_listener.add_global_chunk_listener();
         let custom_data = read_custom_data(&level);
 
-        let scoreboard = server.upgrade().map_or_else(Arc::default, |server| {
-            let _ = level.rt_handle.set(server.runtime.clone());
-            server.scoreboard.clone()
-        });
+        let (scoreboard, tracked_criteria) = server.upgrade().map_or_else(
+            || (Arc::default(), None),
+            |server| {
+                let _ = level.rt_handle.set(server.runtime.clone());
+                (
+                    server.scoreboard.clone(),
+                    Some(Arc::clone(&server.tracked_criteria)),
+                )
+            },
+        );
 
         let dimension_folder = &folder.dim_folder;
         let dragon_fight = dragon_fight::DragonFight::for_dimension(&level, &dimension);
@@ -594,6 +603,7 @@ impl World {
             island_schedule: std::sync::Mutex::default(),
             random: std::sync::Mutex::new(LegacyRand::from_seed(get_seed())),
             scoreboard_has_teams,
+            tracked_criteria,
             scoreboard,
             worldborder: std::sync::Mutex::new(Worldborder::new(
                 0.0,
@@ -2452,12 +2462,11 @@ impl World {
 
         // 3. Parallel Random Ticks via Rayon
         // TODO: vanilla runs these in order too; observers on crops get their tick order from it.
-        let world = self.clone();
+        let world: &Arc<Self> = self;
         tick_data
             .random_ticks
             .par_chunks(BATCH_SIZE)
             .for_each(|batch| {
-                let world = world.clone();
                 for scheduled_tick in batch {
                     let pos = scheduled_tick.position;
                     let (block_and_state, fluid) =
@@ -2479,7 +2488,7 @@ impl World {
                             world.block_registry.get_pumpkin_block(block.id)
                     {
                         pumpkin_block.random_tick(RandomTickArgs {
-                            world: &world,
+                            world,
                             block,
                             state_id,
                             position: &pos,
@@ -2490,7 +2499,7 @@ impl World {
                         && let Some(pumpkin_fluid) =
                             world.block_registry.get_pumpkin_fluid(fluid.id)
                     {
-                        pumpkin_fluid.random_tick(fluid, &world, &pos);
+                        pumpkin_fluid.random_tick(fluid, world, &pos);
                     }
                 }
             });
@@ -2512,35 +2521,163 @@ impl World {
         let spawn_enemies = !peaceful && spawn_monsters && spawn_mobs;
         let spawn_list = spawn_list_for_tick(self, &spawn_state, spawn_mobs, spawn_enemies);
 
-        // 5. Chunk Weather (thunder, ice, snow, cauldron precipitation)
-        for &chunk_pos in active_chunks.iter() {
-            self.tick_chunk_weather(chunk_pos, random_tick_speed);
-        }
-
-        // 6. Vanilla `tickSpawningChunk`: inhabited time, then spawning, in shuffled order.
-        let mut spawning_chunks = std::mem::take(
-            &mut *self
-                .spawning_chunks
+        // 5 & 6. Single loaded_chunks pass for weather sampling, inhabited time, and spawning
+        // chunk collection. Snapshot weather, worldborder, and coarse player spawn cells once so
+        // the per-chunk loop avoids repeated mutex locks and O(chunks * players) scans.
+        let (is_raining, is_thundering) = {
+            let weather = self
+                .weather
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
-        for pos in active_chunks.iter() {
-            if let Some(chunk) = self.level.read_chunk_sync(pos, std::clone::Clone::clone) {
-                spawning_chunks.push((*pos, chunk));
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (weather.raining, weather.thundering)
+        };
+        let samples = random_tick_speed.max(0);
+        let max_y = self.dimension.min_y + self.dimension.height;
+        let water_state_id = Block::WATER.default_state.id;
+        let mut rand_gen = rng();
+
+        let (collect_spawning, border_bounds, player_spawn_cells) = if spawn_list.is_empty() {
+            (false, (0.0, 0.0, 0.0, 0.0), FxHashSet::default())
+        } else {
+            let border = {
+                let b = self
+                    .worldborder
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let half = b.new_diameter / 2.0;
+                (
+                    b.center_x - half,
+                    b.center_x + half,
+                    b.center_z - half,
+                    b.center_z + half,
+                )
+            };
+            let mut cells = FxHashSet::default();
+            let mut seen_player_chunks = FxHashSet::default();
+            let players = self.players.load();
+            for player in players.iter() {
+                if player.gamemode.load() == pumpkin_util::GameMode::Spectator {
+                    continue;
+                }
+                let pc = player.get_entity().chunk_pos.load();
+                if !seen_player_chunks.insert(pc) {
+                    continue;
+                }
+                // Conservative 10-chunk margin (> 9 in LocalMobCapCalculator) bucketed into
+                // 8-chunk cells (>> 3) guarantees zero false negatives in O(1) per chunk.
+                let min_cx = pc.x.saturating_sub(10) >> 3;
+                let max_cx = pc.x.saturating_add(10) >> 3;
+                let min_cz = pc.y.saturating_sub(10) >> 3;
+                let max_cz = pc.y.saturating_add(10) >> 3;
+                for cx in min_cx..=max_cx {
+                    for cz in min_cz..=max_cz {
+                        cells.insert(Vector2::new(cx, cz));
+                    }
+                }
+            }
+            (!cells.is_empty(), border, cells)
+        };
+        let (border_min_x, border_max_x, border_min_z, border_max_z) = border_bounds;
+        let chunk_in_border = |chunk_pos: Vector2<i32>| -> bool {
+            let min_x = f64::from(chunk_pos.x << 4);
+            let min_z = f64::from(chunk_pos.y << 4);
+            let max_x = f64::from((chunk_pos.x << 4) + 15);
+            let max_z = f64::from((chunk_pos.y << 4) + 15);
+            min_x >= border_min_x
+                && min_x < border_max_x
+                && min_z >= border_min_z
+                && min_z < border_max_z
+                && max_x >= border_min_x
+                && max_x < border_max_x
+                && max_z >= border_min_z
+                && max_z < border_max_z
+        };
+
+        let mut pending_freeze = Vec::new();
+        let mut pending_precip = Vec::new();
+        let mut pending_thunder = Vec::new();
+        let mut spawning_chunks = if collect_spawning {
+            std::mem::take(
+                &mut *self
+                    .spawning_chunks
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            )
+        } else {
+            Vec::new()
+        };
+
+        for &chunk_pos in active_chunks.iter() {
+            let Some(chunk) = self.level.loaded_chunks.get(&chunk_pos) else {
+                continue;
+            };
+            chunk.inhabited_time.fetch_add(1, Relaxed);
+
+            if is_raining && is_thundering {
+                pending_thunder.push(chunk_pos);
+            } else if samples > 0 {
+                let min_x = chunk_pos.x << 4;
+                let min_z = chunk_pos.y << 4;
+                for _ in 0..samples {
+                    if rand_gen.random_range(0..48) == 0 {
+                        let rand_val = rand_gen.random::<i32>() >> 2;
+                        let x = min_x + (rand_val & 15);
+                        let z = min_z + ((rand_val >> 8) & 15);
+                        if is_raining {
+                            pending_precip.push(BlockPos::new(x, 0, z));
+                        } else {
+                            let below_y = chunk
+                                .heightmap
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .get(ChunkHeightmapType::MotionBlocking, x, z, self.min_y);
+                            if below_y >= self.dimension.min_y
+                                && below_y < max_y
+                                && chunk.section.get_block_absolute_y(
+                                    (x & 15) as usize,
+                                    below_y,
+                                    (z & 15) as usize,
+                                ) == Some(water_state_id)
+                            {
+                                pending_freeze.push(BlockPos::new(x, below_y, z));
+                            }
+                        }
+                    }
+                }
+            }
+
+            if collect_spawning
+                && chunk_in_border(chunk_pos)
+                && player_spawn_cells.contains(&Vector2::new(chunk_pos.x >> 3, chunk_pos.y >> 3))
+            {
+                spawning_chunks.push((chunk_pos, Arc::clone(chunk.value())));
             }
         }
-        if !spawn_list.is_empty() {
-            spawning_chunks.shuffle(&mut rng());
+
+        // DashMap shard guards are released before any world mutation or spawning runs.
+        for pos in pending_freeze {
+            self.try_freeze_water_at(&pos);
         }
-        for (pos, chunk) in &spawning_chunks {
-            chunk.inhabited_time.fetch_add(1, Relaxed);
-            self.tick_spawning_chunk(*pos, chunk, &spawn_list, &spawn_state);
+        for pos in pending_precip {
+            self.tick_precipitation(pos);
         }
-        spawning_chunks.clear();
-        *self
-            .spawning_chunks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = spawning_chunks;
+        for pos in pending_thunder {
+            self.tick_chunk_weather(pos, random_tick_speed);
+        }
+
+        if collect_spawning {
+            if !spawning_chunks.is_empty() {
+                spawning_chunks.shuffle(&mut rand_gen);
+                for (pos, chunk) in &spawning_chunks {
+                    spawn_for_chunk(self, *pos, chunk, &spawn_state, &spawn_list, is_thundering);
+                }
+                spawning_chunks.clear();
+            }
+            *self
+                .spawning_chunks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = spawning_chunks;
+        }
 
         if spawn_mobs && self.dimension == Dimension::OVERWORLD {
             self.phantom_spawner.tick(self, spawn_enemies);
@@ -2549,6 +2686,44 @@ impl World {
             self.village_siege.tick(self, spawn_enemies);
             self.wandering_trader_spawner.tick(self);
         }
+    }
+
+    fn try_freeze_water_at(self: &Arc<Self>, below_pos: &BlockPos) {
+        let top_pos = below_pos.up();
+        let biome = self.get_biome(&top_pos);
+        if biome.weather.warm_enough_to_rain(
+            below_pos.0.x,
+            below_pos.0.y,
+            below_pos.0.z,
+            self.sea_level,
+        ) {
+            return;
+        }
+        let max_y = self.dimension.min_y + self.dimension.height;
+        if below_pos.0.y < self.dimension.min_y || below_pos.0.y >= max_y {
+            return;
+        }
+        if self.get_block_light_level(below_pos).unwrap_or(0) >= 10 {
+            return;
+        }
+        if self.get_block_state_id(below_pos) != Block::WATER.default_state.id {
+            return;
+        }
+        let is_water = |neighbor: BlockPos| {
+            !self.level.is_chunk_loaded(&neighbor.chunk_position())
+                || pumpkin_data::tag::Taggable::has_tag(
+                    self.get_fluid(&neighbor),
+                    &pumpkin_data::tag::Fluid::MINECRAFT_WATER,
+                )
+        };
+        if is_water(below_pos.west())
+            && is_water(below_pos.east())
+            && is_water(below_pos.north())
+            && is_water(below_pos.south())
+        {
+            return;
+        }
+        crate::block::fluid::form_from_fluid(self, below_pos, &Block::WATER, &Block::ICE);
     }
 
     pub fn tick_spawning_chunk(
@@ -3958,6 +4133,17 @@ impl World {
     #[must_use]
     pub fn scoreboard_has_teams(&self) -> bool {
         self.scoreboard_has_teams.load(Ordering::Acquire)
+    }
+
+    /// Lock-free check for whether the server's scoreboard tracks any statistic criterion.
+    ///
+    /// Detached worlds without a live `Server` return `true` to match previous behavior.
+    #[inline]
+    #[must_use]
+    pub fn tracks_statistics(&self) -> bool {
+        self.tracked_criteria
+            .as_ref()
+            .is_none_or(|criteria| criteria.statistics.load(Ordering::Acquire))
     }
 
     /// IMPORTANT: Chunks have to be non-empty

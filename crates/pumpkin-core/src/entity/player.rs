@@ -13,7 +13,7 @@ use std::collections::{HashMap, VecDeque};
 use std::f64::consts::TAU;
 use std::num::NonZero;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicI8, AtomicI32, AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI8, AtomicI32, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -865,6 +865,8 @@ pub struct Player {
     /// Inbound packets waiting to be processed during player tick.
     pub inbound_packets: SegQueue<RawPacket>,
     shoulders: Mutex<shoulders::Shoulders>,
+    /// Dense slot index owned by the current world's `EntityTracker`, or `usize::MAX` when unassigned.
+    pub(crate) tracker_slot: AtomicUsize,
 }
 
 use base64::prelude::*;
@@ -1216,6 +1218,7 @@ impl Player {
             spawn_extra_particles_on_fall: AtomicBool::new(false),
             post_effects: std::sync::Mutex::new(Vec::new()),
             inbound_packets: SegQueue::new(),
+            tracker_slot: AtomicUsize::new(usize::MAX),
         }
     }
 
@@ -4886,11 +4889,9 @@ impl Player {
         }
     }
 
+    #[inline]
     fn tracks_statistics(world: &World) -> bool {
-        world
-            .server
-            .upgrade()
-            .is_none_or(|server| server.tracked_criteria.statistics.load(Ordering::Acquire))
+        world.tracks_statistics()
     }
 
     pub(crate) fn reset_custom_stat(&self, stat: statistics::CustomStatistic) {

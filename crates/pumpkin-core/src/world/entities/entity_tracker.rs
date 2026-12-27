@@ -82,6 +82,7 @@ impl MoveSync {
 struct PlayerViewSnapshot<'a> {
     player: &'a Arc<Player>,
     entity_id: i32,
+    tracker_slot: usize,
     pos: Vector3<f64>,
     watched: Cylindrical,
     view_distance: i32,
@@ -303,9 +304,73 @@ impl PendingActorData {
 }
 
 struct TrackingViewer {
+    tracker_slot: usize,
     bedrock_spawn_queued: AtomicBool,
     forgotten: AtomicBool,
     player: Arc<Player>,
+}
+
+#[derive(Default)]
+struct ViewerSet {
+    map: FxHashMap<Uuid, Arc<TrackingViewer>>,
+    bits: Vec<u64>,
+}
+
+#[inline]
+fn bitset_has(bits: &[u64], slot: usize) -> bool {
+    bits.get(slot >> 6)
+        .is_some_and(|word| (word & (1u64 << (slot & 63))) != 0)
+}
+
+impl ViewerSet {
+    #[inline]
+    fn set_bit(&mut self, slot: usize) {
+        if slot == usize::MAX {
+            return;
+        }
+        let word = slot >> 6;
+        if word >= self.bits.len() {
+            self.bits.resize(word + 1, 0);
+        }
+        if let Some(entry) = self.bits.get_mut(word) {
+            *entry |= 1u64 << (slot & 63);
+        }
+    }
+
+    #[inline]
+    fn clear_bit(&mut self, slot: usize) {
+        if slot == usize::MAX {
+            return;
+        }
+        if let Some(entry) = self.bits.get_mut(slot >> 6) {
+            *entry &= !(1u64 << (slot & 63));
+        }
+    }
+
+    #[inline]
+    fn has_bit(&self, slot: usize) -> bool {
+        bitset_has(&self.bits, slot)
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    #[inline]
+    fn contains_player(&self, player: &Player) -> bool {
+        let slot = player.tracker_slot.load(Relaxed);
+        if slot == usize::MAX {
+            self.map.contains_key(&player.gameprofile.id)
+        } else {
+            self.has_bit(slot)
+        }
+    }
+
+    #[inline]
+    fn clear_bits(&mut self) {
+        self.bits.clear();
+    }
 }
 
 pub struct TrackedEntity {
@@ -314,7 +379,7 @@ pub struct TrackedEntity {
     pub tracking_range: u32,
     pub update_interval: u32,
     pub track_deltas: bool,
-    seen_by: RwLock<FxHashMap<Uuid, Arc<TrackingViewer>>>,
+    seen_by: RwLock<ViewerSet>,
     viewer_count: AtomicU32,
     retired: AtomicBool,
     /// Bedrock players in `seen_by`.
@@ -399,16 +464,32 @@ impl TrackedEntity {
         self.seen_by
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .map
             .contains_key(uuid)
     }
 
-    fn has_viewer(&self, player: &Player) -> bool {
+    #[must_use]
+    pub fn is_seen_by_player(&self, player: &Player) -> bool {
         if self.viewer_count.load(Ordering::Acquire) == 0 {
             return false;
         }
         self.seen_by
             .read()
             .unwrap_or_else(PoisonError::into_inner)
+            .contains_player(player)
+    }
+
+    fn has_viewer(&self, player: &Player) -> bool {
+        if self.viewer_count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let guard = self.seen_by.read().unwrap_or_else(PoisonError::into_inner);
+        let slot = player.tracker_slot.load(Relaxed);
+        if slot != usize::MAX && !guard.has_bit(slot) {
+            return false;
+        }
+        guard
+            .map
             .get(&player.gameprofile.id)
             .is_some_and(|viewer| std::ptr::eq(viewer.player.as_ref(), player))
     }
@@ -862,6 +943,7 @@ impl TrackedEntity {
         // Java observers run on the writer, so enqueuing cannot reenter the tracker.
         let viewers = self.seen_by.read().unwrap_or_else(PoisonError::into_inner);
         let mut java_viewers = viewers
+            .map
             .values()
             .filter_map(|viewer| viewer.player.client.java().map(|client| (viewer, client)))
             .peekable();
@@ -1088,14 +1170,14 @@ impl TrackedEntity {
         if dist_sq <= range_sq && self.broadcast_to_player(player) {
             if let Some(ready) = ready_chunks {
                 if ready.contains(&entity_chunk) {
-                    if self.is_seen_by(&player.gameprofile.id) {
+                    if self.is_seen_by_player(player) {
                         return;
                     }
                     self.add_pairing(player);
                     return;
                 }
             } else {
-                if !chunk_changed && self.is_seen_by(&player.gameprofile.id) {
+                if !chunk_changed && self.is_seen_by_player(player) {
                     return;
                 }
                 // Vanilla `isChunkTracked`: never spawn before the chunk packet.
@@ -1105,7 +1187,7 @@ impl TrackedEntity {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .is_chunk_ready(&entity_chunk)
                 {
-                    if chunk_changed && self.is_seen_by(&player.gameprofile.id) {
+                    if chunk_changed && self.is_seen_by_player(player) {
                         return;
                     }
                     self.add_pairing(player);
@@ -1175,12 +1257,17 @@ impl TrackedEntity {
                 .watched
                 .is_within_distance(entity_chunk.x, entity_chunk.y)
             {
-                if seen_guard
-                    .get_or_insert_with(|| {
+                let seen = {
+                    let guard = seen_guard.get_or_insert_with(|| {
                         self.seen_by.read().unwrap_or_else(PoisonError::into_inner)
-                    })
-                    .contains_key(&snap.player.gameprofile.id)
-                {
+                    });
+                    if snap.tracker_slot == usize::MAX {
+                        guard.map.contains_key(&snap.player.gameprofile.id)
+                    } else {
+                        guard.has_bit(snap.tracker_slot)
+                    }
+                };
+                if seen {
                     seen_guard = None;
                     self.remove_player(snap.player);
                 }
@@ -1199,9 +1286,16 @@ impl TrackedEntity {
                 f64::from((effective_range as i32).min(snap.view_distance) * 16);
             let range_sq = visible_range_blocks * visible_range_blocks;
             let in_range = dist_sq <= range_sq && self.broadcast_to_player(snap.player);
-            let currently_seen = seen_guard
-                .get_or_insert_with(|| self.seen_by.read().unwrap_or_else(PoisonError::into_inner))
-                .contains_key(&snap.player.gameprofile.id);
+            let currently_seen = {
+                let guard = seen_guard.get_or_insert_with(|| {
+                    self.seen_by.read().unwrap_or_else(PoisonError::into_inner)
+                });
+                if snap.tracker_slot == usize::MAX {
+                    guard.map.contains_key(&snap.player.gameprofile.id)
+                } else {
+                    guard.has_bit(snap.tracker_slot)
+                }
+            };
             if in_range
                 && currently_seen
                 && (!chunk_changed || snap.ready_chunks.contains(&entity_chunk))
@@ -1966,6 +2060,7 @@ impl TrackedEntity {
             .seen_by
             .read()
             .unwrap_or_else(PoisonError::into_inner)
+            .map
             .get(&player.gameprofile.id)
             .cloned();
         drop(transition);
@@ -1983,7 +2078,8 @@ impl TrackedEntity {
             self.retired.store(true, Relaxed);
             self.viewer_count.store(0, Ordering::Release);
             self.bedrock_watchers.store(0, Relaxed);
-            std::mem::take(&mut *viewers)
+            viewers.clear_bits();
+            std::mem::take(&mut viewers.map)
         };
         let java_data = OnceCell::new();
         viewers.retain(|_, viewer| self.begin_removal(&viewer.player, &java_data));
@@ -2018,13 +2114,14 @@ impl TrackedEntity {
         use std::collections::hash_map::Entry;
 
         let mut viewers = self.seen_by.write().unwrap_or_else(PoisonError::into_inner);
-        if let Entry::Occupied(entry) = viewers.entry(player.gameprofile.id)
+        if let Entry::Occupied(entry) = viewers.map.entry(player.gameprofile.id)
             && std::ptr::eq(entry.get().player.as_ref(), player)
         {
             if player.client.bedrock().is_some() {
                 self.bedrock_watchers.fetch_sub(1, Relaxed);
             }
             let viewer = entry.remove();
+            viewers.clear_bit(viewer.tracker_slot);
             self.viewer_count.fetch_sub(1, Ordering::Release);
             if forget {
                 viewer.forgotten.store(true, Ordering::Release);
@@ -2043,15 +2140,18 @@ impl TrackedEntity {
         if self.retired.load(Relaxed) || self.entity.get_entity().is_removed() {
             return None;
         }
-        let Entry::Vacant(entry) = viewers.entry(player.gameprofile.id) else {
+        let Entry::Vacant(entry) = viewers.map.entry(player.gameprofile.id) else {
             return None;
         };
+        let tracker_slot = player.tracker_slot.load(Relaxed);
         let viewer = Arc::new(TrackingViewer {
+            tracker_slot,
             bedrock_spawn_queued: AtomicBool::new(false),
             forgotten: AtomicBool::new(false),
             player: player.clone(),
         });
         entry.insert(viewer.clone());
+        viewers.set_bit(tracker_slot);
         self.viewer_count.fetch_add(1, Ordering::Release);
         if let Some(client) = player.client.bedrock() {
             self.bedrock_watchers.fetch_add(1, Relaxed);
@@ -2067,6 +2167,7 @@ impl TrackedEntity {
         (!self.retired.load(Relaxed)
             && !self.entity.get_entity().is_removed()
             && seen_by
+                .map
                 .get(&viewer.player.gameprofile.id)
                 .is_some_and(|current| Arc::ptr_eq(current, viewer)))
         .then_some(seen_by)
@@ -2083,7 +2184,7 @@ impl TrackedEntity {
         if seen_by.is_empty() {
             return;
         }
-        World::broadcast_java_players(packet, seen_by.values().map(|viewer| &viewer.player));
+        World::broadcast_java_players(packet, seen_by.map.values().map(|viewer| &viewer.player));
     }
 
     pub fn send_to_tracking_players_bedrock<P: BClientPacket + Sync>(
@@ -2103,6 +2204,7 @@ impl TrackedEntity {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let recipients = seen_by
+            .map
             .values()
             .filter_map(|viewer| viewer.player.client.bedrock());
         World::broadcast_bedrock_grouped(packet, recipients);
@@ -2115,6 +2217,7 @@ impl TrackedEntity {
         self.seen_by
             .read()
             .unwrap_or_else(PoisonError::into_inner)
+            .map
             .values()
             .filter(|v| v.player.client.bedrock().is_some())
             .cloned()
@@ -2207,11 +2310,12 @@ impl TrackedEntity {
         if seen_by.is_empty() {
             return;
         }
-        World::broadcast_java_players(je_packet, seen_by.values().map(|viewer| &viewer.player));
+        World::broadcast_java_players(je_packet, seen_by.map.values().map(|viewer| &viewer.player));
         if self.has_bedrock_watchers() {
             World::broadcast_bedrock_grouped(
                 be_packet,
                 seen_by
+                    .map
                     .values()
                     .filter_map(|viewer| viewer.player.client.bedrock()),
             );
@@ -2260,6 +2364,7 @@ impl TrackedEntity {
         World::broadcast_java_players(
             packet,
             seen_by
+                .map
                 .values()
                 .map(|viewer| &viewer.player)
                 .filter(|p| filter(p)),
@@ -2285,6 +2390,7 @@ impl TrackedEntity {
             return;
         }
         let recipients = seen_by
+            .map
             .values()
             .map(|viewer| &viewer.player)
             .filter(|p| filter(p));
@@ -2306,10 +2412,33 @@ impl TrackedEntity {
     }
 }
 
+#[derive(Default)]
+struct TrackerSlotPool {
+    next: usize,
+    free: Vec<usize>,
+}
+
+impl TrackerSlotPool {
+    fn allocate(&mut self) -> usize {
+        self.free.pop().unwrap_or_else(|| {
+            let slot = self.next;
+            self.next = self.next.saturating_add(1);
+            slot
+        })
+    }
+
+    fn release(&mut self, slot: usize) {
+        if slot != usize::MAX {
+            self.free.push(slot);
+        }
+    }
+}
+
 pub struct EntityTracker {
     pub entity_map: DashMap<i32, Arc<TrackedEntity>>,
     /// Chunk coordinate -> entity IDs currently indexed in that chunk.
     chunk_entities: DashMap<Vector2<i32>, FxHashSet<i32>>,
+    slot_pool: Mutex<TrackerSlotPool>,
 }
 
 impl Default for EntityTracker {
@@ -2324,6 +2453,42 @@ impl EntityTracker {
         Self {
             entity_map: DashMap::new(),
             chunk_entities: DashMap::new(),
+            slot_pool: Mutex::default(),
+        }
+    }
+
+    fn ensure_player_slot(&self, player: &Player) -> usize {
+        let existing = player.tracker_slot.load(Relaxed);
+        if existing != usize::MAX {
+            return existing;
+        }
+        let candidate = self
+            .slot_pool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .allocate();
+        match player
+            .tracker_slot
+            .compare_exchange(usize::MAX, candidate, Relaxed, Relaxed)
+        {
+            Ok(_) => candidate,
+            Err(actual) => {
+                self.slot_pool
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .release(candidate);
+                actual
+            }
+        }
+    }
+
+    fn release_player_slot(&self, player: &Player) {
+        let slot = player.tracker_slot.swap(usize::MAX, Relaxed);
+        if slot != usize::MAX {
+            self.slot_pool
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .release(slot);
         }
     }
 
@@ -2390,7 +2555,7 @@ impl EntityTracker {
         mut f: F,
     ) {
         for entry in &self.entity_map {
-            if entry.value().is_seen_by(&player.gameprofile.id) {
+            if entry.value().is_seen_by_player(player) {
                 f(&entry.value().entity);
             }
         }
@@ -2401,6 +2566,9 @@ impl EntityTracker {
         let range = entity_type.client_tracking_range;
         if range == 0 {
             return;
+        }
+        if let Some(player) = entity.get_player() {
+            self.ensure_player_slot(player);
         }
         let update_interval = entity_type.update_interval;
         let track_deltas = entity_type.track_deltas;
@@ -2425,6 +2593,7 @@ impl EntityTracker {
 
     /// Must only be called after the player's own `CLogin` packet has been sent.
     pub fn pair_new_player_with_tracked_entities(&self, player_arc: &Arc<Player>, world: &World) {
+        self.ensure_player_slot(player_arc);
         let entity_id = player_arc.get_entity().entity_id;
         for tracked in self.tracking_snapshot(|tracked| tracked.entity_id != entity_id) {
             tracked.update_player(player_arc, world);
@@ -2443,6 +2612,7 @@ impl EntityTracker {
 
     /// Vanilla `PlayerList.respawn` recreates the player -> forget and re-pair it as a viewer.
     pub fn repair_respawned_player(&self, player: &Arc<Player>, world: &World) {
+        self.ensure_player_slot(player);
         let entity_id = player.get_entity().entity_id;
         for tracked in self.tracking_snapshot(|tracked| tracked.entity_id != entity_id) {
             tracked.forget_player(player);
@@ -2460,6 +2630,7 @@ impl EntityTracker {
         if chunks.is_empty() {
             return;
         }
+        self.ensure_player_slot(player);
         let entity_id = player.get_entity().entity_id;
         let mut to_update = Vec::new();
         let mut seen_chunks = (chunks.len() > 1)
@@ -2489,11 +2660,10 @@ impl EntityTracker {
     pub fn remove_entity(&self, entity: &dyn EntityBase, world: &World) {
         let entity_id = entity.get_entity().entity_id;
         if let Some(player) = entity.get_player() {
-            for tracked in
-                self.tracking_snapshot(|tracked| tracked.is_seen_by(&player.gameprofile.id))
-            {
+            for tracked in self.tracking_snapshot(|tracked| tracked.is_seen_by_player(player)) {
                 tracked.remove_player(player);
             }
+            self.release_player_slot(player);
         }
 
         if let Some((_, tracked)) = self.entity_map.remove(&entity_id) {
@@ -2518,6 +2688,44 @@ impl EntityTracker {
             self.sync_tracked_chunk(&tracked, entity_base.chunk_pos.load());
             let players = world.players.load();
             tracked.update_players(players.as_ref(), world);
+        }
+    }
+
+    fn write_player_tick_update(
+        java: &JavaClient,
+        upd: &PlayerTickUpdate,
+        threshold: Option<usize>,
+        can_batch: bool,
+        batch_len: usize,
+        buf: &mut Vec<u8>,
+    ) {
+        if can_batch {
+            match threshold {
+                None => {
+                    if buf.is_empty() {
+                        buf.reserve(1024.min(batch_len * 32));
+                    }
+                    buf.extend_from_slice(&upd.framed_uncompressed);
+                }
+                Some(t) if upd.max_raw_len < t => {
+                    if buf.is_empty() {
+                        buf.reserve(1024.min(batch_len * 32));
+                    }
+                    buf.extend_from_slice(&upd.framed_compressed_zero);
+                }
+                Some(_) => {
+                    if !buf.is_empty() {
+                        let _ = java.try_enqueue_pre_framed_batch(Bytes::from(std::mem::take(buf)));
+                    }
+                    for raw in &upd.raw_packets {
+                        java.try_enqueue_packet_data(raw.clone());
+                    }
+                }
+            }
+        } else {
+            for raw in &upd.raw_packets {
+                java.try_enqueue_packet_data(raw.clone());
+            }
         }
     }
 
@@ -2549,66 +2757,98 @@ impl EntityTracker {
                 .collect();
 
             if !updates.is_empty() {
-                let locked_updates: Vec<_> = updates
+                let all_slotted = players
                     .iter()
-                    .map(|upd| {
-                        let guard = upd
-                            .tracked
-                            .seen_by
-                            .read()
-                            .unwrap_or_else(PoisonError::into_inner);
-                        (upd, guard)
-                    })
-                    .collect();
+                    .all(|p| p.tracker_slot.load(Relaxed) != usize::MAX);
+                if all_slotted {
+                    // Snapshot compact viewer bitsets (~128 B/player at 1,000 players) and drop
+                    // all `seen_by` locks before the parallel viewer gather so membership checks
+                    // stay lock-free and L2-cache resident.
+                    let bit_updates: Vec<(&PlayerTickUpdate, Vec<u64>)> = updates
+                        .iter()
+                        .map(|upd| {
+                            let bits = upd
+                                .tracked
+                                .seen_by
+                                .read()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .bits
+                                .clone();
+                            (upd, bits)
+                        })
+                        .collect();
 
-                players.par_iter().for_each(|viewer| {
-                    let Some(java) = viewer.client.java() else {
-                        return;
-                    };
-                    let viewer_id = viewer.gameprofile.id;
-                    let threshold = java.compression_threshold();
-                    let can_batch = !java.has_packet_sent_handlers();
-                    let mut buf: Vec<u8> = Vec::new();
-                    for (upd, seen_guard) in &locked_updates {
-                        if !seen_guard.contains_key(&viewer_id) {
-                            continue;
-                        }
-                        if can_batch {
-                            match threshold {
-                                None => {
-                                    if buf.is_empty() {
-                                        buf.reserve(1024.min(locked_updates.len() * 32));
-                                    }
-                                    buf.extend_from_slice(&upd.framed_uncompressed);
-                                }
-                                Some(t) if upd.max_raw_len < t => {
-                                    if buf.is_empty() {
-                                        buf.reserve(1024.min(locked_updates.len() * 32));
-                                    }
-                                    buf.extend_from_slice(&upd.framed_compressed_zero);
-                                }
-                                Some(_) => {
-                                    if !buf.is_empty() {
-                                        let _ = java.try_enqueue_pre_framed_batch(Bytes::from(
-                                            std::mem::take(&mut buf),
-                                        ));
-                                    }
-                                    for raw in &upd.raw_packets {
-                                        java.try_enqueue_packet_data(raw.clone());
-                                    }
-                                }
+                    players.par_iter().for_each(|viewer| {
+                        let Some(java) = viewer.client.java() else {
+                            return;
+                        };
+                        let viewer_slot = viewer.tracker_slot.load(Relaxed);
+                        let threshold = java.compression_threshold();
+                        let can_batch = !java.has_packet_sent_handlers();
+                        let mut buf: Vec<u8> = Vec::new();
+                        for (upd, bits) in &bit_updates {
+                            if !bitset_has(bits, viewer_slot) {
+                                continue;
                             }
-                        } else {
-                            for raw in &upd.raw_packets {
-                                java.try_enqueue_packet_data(raw.clone());
-                            }
+                            Self::write_player_tick_update(
+                                java,
+                                upd,
+                                threshold,
+                                can_batch,
+                                bit_updates.len(),
+                                &mut buf,
+                            );
                         }
-                    }
-                    if !buf.is_empty() {
-                        let _ = java.try_enqueue_pre_framed_batch(Bytes::from(buf));
-                    }
-                });
-                drop(locked_updates);
+                        if !buf.is_empty() {
+                            let _ = java.try_enqueue_pre_framed_batch(Bytes::from(buf));
+                        }
+                    });
+                } else {
+                    let locked_updates: Vec<_> = updates
+                        .iter()
+                        .map(|upd| {
+                            let guard = upd
+                                .tracked
+                                .seen_by
+                                .read()
+                                .unwrap_or_else(PoisonError::into_inner);
+                            (upd, guard)
+                        })
+                        .collect();
+
+                    players.par_iter().for_each(|viewer| {
+                        let Some(java) = viewer.client.java() else {
+                            return;
+                        };
+                        let viewer_id = viewer.gameprofile.id;
+                        let viewer_slot = viewer.tracker_slot.load(Relaxed);
+                        let threshold = java.compression_threshold();
+                        let can_batch = !java.has_packet_sent_handlers();
+                        let mut buf: Vec<u8> = Vec::new();
+                        for (upd, seen_guard) in &locked_updates {
+                            let seen = if viewer_slot == usize::MAX {
+                                seen_guard.map.contains_key(&viewer_id)
+                            } else {
+                                seen_guard.has_bit(viewer_slot)
+                            };
+                            if !seen {
+                                continue;
+                            }
+                            Self::write_player_tick_update(
+                                java,
+                                upd,
+                                threshold,
+                                can_batch,
+                                locked_updates.len(),
+                                &mut buf,
+                            );
+                        }
+                        if !buf.is_empty() {
+                            let _ = java.try_enqueue_pre_framed_batch(Bytes::from(buf));
+                        }
+                    });
+                    drop(locked_updates);
+                }
             }
         }
 
@@ -2656,12 +2896,13 @@ impl EntityTracker {
                     states.iter().map(|state| state.entity_chunk).collect()
                 };
 
-                let player_watched: Vec<(i32, Vector3<f64>, Cylindrical, i32)> = players
+                let player_watched: Vec<(i32, usize, Vector3<f64>, Cylindrical, i32)> = players
                     .iter()
                     .map(|player| {
                         let entity = player.get_entity();
                         (
                             entity.entity_id,
+                            player.tracker_slot.load(Relaxed),
                             entity.pos.load(),
                             player.watched_section.load(),
                             get_view_distance(player).get() as i32,
@@ -2670,7 +2911,7 @@ impl EntityTracker {
                     .collect();
 
                 let snapshot_ready_chunks = |idx: usize| -> FxHashSet<Vector2<i32>> {
-                    let (entity_id, _, watched, _) = player_watched[idx];
+                    let (entity_id, _, _, watched, _) = player_watched[idx];
                     let candidates = if moved_player_ids.contains(&entity_id) {
                         &all_entity_chunks
                     } else {
@@ -2709,16 +2950,22 @@ impl EntityTracker {
                     .iter()
                     .zip(&player_watched)
                     .zip(&ready_per_player)
-                    .map(|((player, &(entity_id, pos, watched, view_distance)), ready_chunks)| {
-                        PlayerViewSnapshot {
-                            player,
-                            entity_id,
-                            pos,
-                            watched,
-                            view_distance,
+                    .map(
+                        |(
+                            (player, &(entity_id, tracker_slot, pos, watched, view_distance)),
                             ready_chunks,
-                        }
-                    })
+                        )| {
+                            PlayerViewSnapshot {
+                                player,
+                                entity_id,
+                                tracker_slot,
+                                pos,
+                                watched,
+                                view_distance,
+                                ready_chunks,
+                            }
+                        },
+                    )
                     .collect();
 
                 let moved_snapshots: Vec<PlayerViewSnapshot<'_>> = if moved_player_ids.is_empty() {

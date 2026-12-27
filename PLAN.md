@@ -53,9 +53,16 @@ Goal: Fix the pure, vanilla-safe bottlenecks causing Stock Pumpkin to drop to ~7
 - **UniverseSpigot research takeaways:** Public info is intentionally opaque (closed-source ~$70/version Paper/Purpur fork with Discord vetting, cited at ~400–1,000 players on networks like Hoplite/Boxhunt). Its publicly described pillars map directly onto Beetroot's roadmap: (1) offloaded/low-latency packet I/O & validation, (2) reworked crowd entity tracking + collision/AI throttling, (3) expanded async chunk I/O & allocation reduction, and (4) tuned PvP hit-registration/knockback under load. Unlike UniverseSpigot, Beetroot avoids JVM GC overhead entirely and aims to keep vanilla mechanics intact by default with aggressive crowd optimizations opt-in.
 - **Regionalized multithreading (far-future last resort):** Only if single-threaded main tick hits a hard ceiling even after all algorithmic, caching, and networking optimizations — consider ShreddedPaper/Folia-style regionalized ticking for massively spread-out worlds.
 
-### Opt-In Crowd Bandwidth Knobs (Non-Vanilla / Config-Gated)
-- **Distance-Based Movement LOD:** Configurable distance tiers (e.g., full 20 Hz within 16 blocks, 10 Hz at 16–32 blocks, 4 Hz beyond 32 blocks using drift-free absolute `CEntityPositionSync`) — slashes crowd TX bandwidth without making players pop invisible like ShreddedPaper's `max-trackers-per-entity`.
-- **Configurable crowd collision limits:** Opt-in `[world.entity_collision]` caps (`max_player_entity_collisions`, `player_push_crowd_threshold`, `broadcast_push_velocity`).
+### Configuration & Hot-Reload (`beetroot.yml` + `/beetroot reload`)
+- **Dedicated Beetroot config (`beetroot.yml`):** Keep all Beetroot-specific optimizations and knobs in a clean, familiar `beetroot.yml` file (grouped by subsystem like Paper/Purpur configs) rather than cluttering Pumpkin's base configs.
+- **Hot-reload command (`/beetroot reload`):** Reload `beetroot.yml` live without restarting the server (using atomic/ArcSwap live config snapshots so tick/network threads pick up changes immediately).
+
+### Opt-In Crowd Bandwidth Knobs (Config-Gated via `beetroot.yml`)
+- **10 Hz Vanilla Default + Distance-Based Movement LOD (tiered Hz):**
+  - Default player position broadcasts to Vanilla/Paper's **10 Hz** (every 2 ticks) to match client 3-tick interpolation without ballooning bandwidth.
+  - Configurable quality distance tiers in `beetroot.yml`: **full quality** (20 Hz — e.g. 16–32 blocks / 1–2 chunk radius around you), **normal quality** (10 Hz — Vanilla/Paper default), **half/quarter quality** (5 Hz at far distances), plus optional **adaptive density scaling** (keep higher quality automatically when few players are nearby, step down only in huge crowds).
+- **Chunk-border unload hysteresis (vanilla-safe!):** Add a 1-chunk unload buffer (`VD + 1`) + skip re-enqueueing already-sent chunks from `chunk_listener` to eliminate ~75 MB/s of chunk-border strafing ping-pong.
+- **Configurable crowd collision limits & push-velocity toggle:** Opt-in collision caps (`max_player_entity_collisions`, `player_push_crowd_threshold`, `broadcast_push_velocity`).
 
 ### Gameplay Feel & Combat Parity
 - **Vanilla / Paper combat & knockback parity:** Audit and match Vanilla/Paper PvP knockback and hit registration (current Pumpkin knockback feels slightly off).
