@@ -213,7 +213,7 @@ impl RegionFile for PumpFile {
 
     // Writes only touch the changed chunks, so there is nothing to gain from waiting.
     const FLUSH_DELAY: Duration = Duration::ZERO;
-    const CACHE_CAPACITY: usize = 64;
+    const CACHE_CAPACITY: usize = 512;
 
     fn file_name(region: Vector2<i32>) -> String {
         format!("r.{}.{}.pump", region.x, region.y)

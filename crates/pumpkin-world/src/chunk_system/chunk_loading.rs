@@ -16,7 +16,7 @@ pub struct ChunkLoading {
     /// Levels written to `pos_level` since the last send, in order, with `MAX_LEVEL` for
     /// removed entries.
     level_change: Vec<(ChunkPos, i8)>,
-    pub ticket: HashMapType<ChunkPos, Vec<i8>>, // TODO lifetime & id
+    pub ticket: HashMapType<ChunkPos, Vec<(i8, u32)>>, // (level, refcount)
     pub high_priority: Vec<ChunkPos>,
     pub sender: Arc<LevelChannel>,
 }
@@ -41,7 +41,7 @@ impl ChunkLoading {
     fn debug_check_error(&self) -> bool {
         let mut temp = ChunkLevel::default();
         for (ticket_pos, levels) in &self.ticket {
-            let Some(&level) = levels.iter().min() else {
+            let Some(level) = levels.iter().map(|&(lvl, _)| lvl).min() else {
                 continue;
             };
             let range = (Self::MAX_LEVEL - level - 1).max(0) as u8;
@@ -212,10 +212,15 @@ impl ChunkLoading {
         debug_assert!(level < Self::MAX_LEVEL);
         match self.ticket.entry(pos) {
             Entry::Occupied(mut vec) => {
-                vec.get_mut().push(level);
+                let entries = vec.get_mut();
+                if let Some((_, count)) = entries.iter_mut().find(|(lvl, _)| *lvl == level) {
+                    *count += 1;
+                } else {
+                    entries.push((level, 1));
+                }
             }
             Entry::Vacant(empty) => {
-                empty.insert(vec![level]);
+                empty.insert(vec![(level, 1)]);
             }
         }
 
@@ -266,12 +271,20 @@ impl ChunkLoading {
             // warn!("No ticket found at {pos:?}");
             return;
         };
-        let Some(index) = vec.iter().position(|x| *x == level) else {
+        let Some(index) = vec.iter().position(|&(lvl, _)| lvl == level) else {
             // warn!("No ticket found at {pos:?}");
             return;
         };
-        vec.remove(index);
-        let source = *vec.iter().min().unwrap_or(&Self::MAX_LEVEL);
+        if vec[index].1 > 1 {
+            vec[index].1 -= 1;
+        } else {
+            vec.swap_remove(index);
+        }
+        let source = vec
+            .iter()
+            .map(|&(lvl, _)| lvl)
+            .min()
+            .unwrap_or(Self::MAX_LEVEL);
         if vec.is_empty() {
             self.ticket.remove(&pos);
         }
@@ -288,7 +301,7 @@ impl ChunkLoading {
             .ticket
             .iter()
             .filter_map(|(&t_pos, levels)| {
-                let &min_lvl = levels.iter().min()?;
+                let min_lvl = levels.iter().map(|&(lvl, _)| lvl).min()?;
                 let t_range = (Self::MAX_LEVEL - min_lvl - 1).max(0) as i32;
                 ((t_pos.x - pos.x).abs() <= range as i32 + t_range
                     && (t_pos.y - pos.y).abs() <= range as i32 + t_range)

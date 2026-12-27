@@ -159,7 +159,8 @@ pub fn update_position(player: &Arc<Player>) {
                 lock.remove_ticket(held_center, sim);
             }
         }
-        lock.send_change();
+        // Batched once per tick by World::tick (`level.chunk_loading.lock().send_change()`),
+        // avoiding O(players) LevelChannel merges and scheduler resort thrashing per move.
     };
 
     let (loading, unloading) = Cylindrical::changed_chunks(old_cylindrical, new_cylindrical);
