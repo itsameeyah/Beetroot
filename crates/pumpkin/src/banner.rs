@@ -4,7 +4,7 @@ use std::{
 };
 
 use pumpkin_config::logging::LoggingConfig;
-use pumpkin_core::{FILE_ONLY_TARGET, GIT_HASH, GIT_HASH_FULL};
+use pumpkin_core::{FILE_ONLY_TARGET, GIT_HASH};
 use pumpkin_data::packet::CURRENT_MC_VERSION;
 use pumpkin_util::text::{
     TextComponent,
@@ -15,21 +15,19 @@ use pumpkin_world::{CURRENT_BEDROCK_MC_PROTOCOL, CURRENT_BEDROCK_MC_VERSION};
 use terminal_size::{Width, terminal_size};
 use tracing::{Level, enabled, info, warn};
 
-use crate::dedicated_server::{
-    CARGO_PKG_VERSION, DEVELOPMENT_NOTICE, DISCORD_URL, DONATE_URL, ISSUES_URL,
-};
+use crate::dedicated_server::{CARGO_PKG_VERSION, DEVELOPMENT_NOTICE, UPSTREAM_URL};
 
 /// Truecolor half-block art, every line padded to the same width.
 const ART: &str = include_str!("banner.ans");
 /// Columns the art takes up, including the space in front of it.
 const ART_WIDTH: usize = 31;
-/// Columns of the longest info line, the issues link.
-const INFO_WIDTH: usize = "Issues   ".len() + ISSUES_URL.len();
+/// Columns of the longest info line.
+const INFO_WIDTH: usize = DEVELOPMENT_NOTICE.len();
 /// Narrowest column the info is wrapped into before it moves below the art.
 const MIN_INFO_WIDTH: usize = 24;
 const MIN_GAP: usize = 2;
 const MAX_GAP: usize = 6;
-const ORANGE: RGBColor = RGBColor::new(255, 135, 20);
+const BEETROOT: RGBColor = RGBColor::new(196, 38, 92);
 
 /// A piece of an info line with one style. The text is ASCII, so bytes are columns.
 struct Span {
@@ -197,20 +195,13 @@ fn info_lines() -> [Vec<Span>; 10] {
     [
         vec![
             Span {
-                color: Some(Color::Rgb(ORANGE)),
-                ..Span::plain("Pumpkin")
+                color: Some(Color::Rgb(BEETROOT)),
+                ..Span::plain("Beetroot")
             },
             Span::plain(" v"),
             Span::colored(CARGO_PKG_VERSION, NamedColor::Green),
             Span::plain(" ("),
-            Span {
-                color: Some(Color::Named(NamedColor::Blue)),
-                underlined: true,
-                ..Span::link(
-                    GIT_HASH,
-                    &format!("https://github.com/Pumpkin-MC/Pumpkin/commit/{GIT_HASH_FULL}"),
-                )
-            },
+            Span::colored(GIT_HASH, NamedColor::Blue),
             Span::plain(")"),
         ],
         Vec::new(),
@@ -229,9 +220,15 @@ fn info_lines() -> [Vec<Span>; 10] {
         Vec::new(),
         vec![Span::colored(DEVELOPMENT_NOTICE, NamedColor::DarkRed)],
         Vec::new(),
-        link("Issues   ", NamedColor::DarkAqua, ISSUES_URL),
-        link("Discord  ", NamedColor::DarkBlue, DISCORD_URL),
-        link("Donate   ", NamedColor::DarkPurple, DONATE_URL),
+        link("Upstream  ", NamedColor::DarkAqua, UPSTREAM_URL),
+        vec![
+            Span::colored("Config    ", NamedColor::Gold),
+            Span::plain("beetroot.yml (/beetroot reload)"),
+        ],
+        vec![
+            Span::colored("Metrics   ", NamedColor::LightPurple),
+            Span::plain("/perf & /tpsbar | Voice Chat: UDP 24454"),
+        ],
     ]
 }
 

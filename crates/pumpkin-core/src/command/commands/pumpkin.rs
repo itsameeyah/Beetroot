@@ -23,7 +23,7 @@ use crate::telemetry::{
 };
 use crate::{GIT_HASH, GIT_HASH_FULL};
 
-const DESCRIPTION: &str = "Display information about Pumpkin.";
+const DESCRIPTION: &str = "Display information about Beetroot (high-performance Pumpkin fork).";
 const PERMISSION: &str = "pumpkin:command.pumpkin";
 const ARG_SERVER_NAME: &str = "name";
 const DEFAULT_ACCOUNTS_URL: &str = "https://accounts.pumpkinmc.org";
@@ -197,7 +197,7 @@ async fn fetch_sponsors() -> TextComponent {
         .unwrap_or_default();
     let response = client.get(url).send().await;
 
-    let mut sponsors_text = TextComponent::text("Pumpkin Sponsors:\n")
+    let mut sponsors_text = TextComponent::text("Upstream Pumpkin Sponsors:\n")
         .color_named(NamedColor::Gold)
         .bold();
 
@@ -239,7 +239,7 @@ async fn fetch_sponsors() -> TextComponent {
         }
 
         sponsors_text = sponsors_text.add_child(
-            TextComponent::text("\nSupport Pumpkin: ")
+            TextComponent::text("\nSupport Upstream Pumpkin: ")
                 .color_named(NamedColor::Gray)
                 .add_child(
                     TextComponent::text("[Become a Sponsor]")
@@ -445,7 +445,7 @@ fn format_contributors_message(
         .collect::<Vec<_>>()
         .join(", ");
 
-    let mut msg = TextComponent::text(format!("Pumpkin Contributors ({count}):\n"))
+    let mut msg = TextComponent::text(format!("Upstream Pumpkin Contributors ({count}):\n"))
         .color_named(NamedColor::Green)
         .bold();
     msg = msg.add_child(
@@ -487,7 +487,7 @@ impl CommandExecutor for ContributorsExecutor {
             context.source.send_message(msg);
         } else {
             context.source.send_message(
-                TextComponent::text("Fetching Pumpkin contributors and sponsors...")
+                TextComponent::text("Fetching upstream Pumpkin contributors and sponsors...")
                     .color_named(NamedColor::Gray),
             );
         }
@@ -573,7 +573,7 @@ fn resolve_link_server_name(
         .filter(|s| !s.is_empty())
         .or_else(|| configured_name.map(str::trim).filter(|s| !s.is_empty()))
         .or_else(|| motd.map(str::trim).filter(|s| !s.is_empty()))
-        .unwrap_or("Pumpkin Server")
+        .unwrap_or("Beetroot Server")
         .to_string()
 }
 
@@ -863,7 +863,7 @@ mod test {
         );
         assert_eq!(
             resolve_link_server_name(None, Some(""), Some("")),
-            "Pumpkin Server"
+            "Beetroot Server"
         );
     }
 

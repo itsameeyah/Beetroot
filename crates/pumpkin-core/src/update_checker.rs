@@ -120,7 +120,7 @@ pub async fn check_for_updates_from_url(
     connect_timeout_ms: u32,
     read_timeout_ms: u32,
 ) -> Result<Option<GitHubRelease>, reqwest::Error> {
-    let user_agent = format!("Pumpkin-Server/{CARGO_PKG_VERSION}");
+    let user_agent = format!("Beetroot-Server/{CARGO_PKG_VERSION}");
     let client = pumpkin_auth::client_builder()
         .connect_timeout(Duration::from_millis(u64::from(connect_timeout_ms)))
         .timeout(Duration::from_millis(u64::from(read_timeout_ms)))
@@ -146,7 +146,7 @@ pub async fn check_for_updates_from_url(
 /// Builds the chat message sent to operators when a new Pumpkin update is available.
 #[must_use]
 pub fn build_update_notification_message(release: &GitHubRelease) -> TextComponent {
-    TextComponent::text("[Pumpkin] ")
+    TextComponent::text("[Beetroot] ")
         .color_named(NamedColor::Gold)
         .bold()
         .add_child(
@@ -217,7 +217,7 @@ pub fn start_update_checker(server: &Arc<Server>) {
         match result {
             Ok(Some(release)) => {
                 warn!(
-                    "A new version of Pumpkin is available: {} (current: {}). Download it at {}",
+                    "A new version of Beetroot is available: {} (current: {}). Download it at {}",
                     TextComponent::text(release.tag_name.clone())
                         .color_named(NamedColor::Green)
                         .to_pretty_console(),
@@ -241,10 +241,10 @@ pub fn start_update_checker(server: &Arc<Server>) {
                 let _ = server_task.available_update.set(release);
             }
             Ok(None) => {
-                debug!("Pumpkin is up to date ({CARGO_PKG_VERSION}).");
+                debug!("Beetroot is up to date ({CARGO_PKG_VERSION}).");
             }
             Err(err) => {
-                debug!("Failed to check for Pumpkin updates: {err}");
+                debug!("Failed to check for Beetroot updates: {err}");
             }
         }
     });

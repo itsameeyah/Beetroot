@@ -2089,16 +2089,21 @@ mod tests {
         let level = tick_test_level(&folder, &chunks);
         let active = chunks.into_iter().collect();
         let mut ticks = TickData::default();
-        for i in 0..65_536 {
+        let limit = pumpkin_config::beetroot::get()
+            .world
+            .max_scheduled_ticks_per_tick
+            .clamp(1, 65_536);
+        let mut last = BlockPos::new(0, 0, 0);
+        for i in 0..limit as i32 {
             let pos = BlockPos::new(i % 16, i / 256, (i / 16) % 16);
             level.schedule_block_tick(&Block::OBSERVER, pos, 1, TickPriority::Normal);
+            last = pos;
         }
-        let last = BlockPos::new(15, 255, 15);
         let urgent = BlockPos::new(16, 64, 0);
         level.schedule_block_tick(&Block::OBSERVER, urgent, 1, TickPriority::High);
         level.schedule_fluid_tick(&Fluid::WATER, urgent, 1, TickPriority::Normal);
         tick_level(&level, &mut ticks, &active);
-        assert_eq!(ticks.block_ticks.len(), 65_536);
+        assert_eq!(ticks.block_ticks.len(), limit);
         assert_eq!(ticks.fluid_ticks.len(), 1);
         assert_eq!(ticks.block_ticks[0].position, urgent);
         assert!(level.is_block_tick_scheduled(&last, &Block::OBSERVER));

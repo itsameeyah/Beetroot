@@ -93,6 +93,22 @@ impl MoveSync {
 /// players under `max-visible-players` so players near the crowd boundary don't flicker.
 const VIS_HYSTERESIS_SQ_MULT: f64 = 1.3225;
 
+/// Maps a world XZ position to an 8×8-block spatial cell for cached crowd LOD cutoffs.
+#[inline]
+const fn crowd_cell(pos: Vector3<f64>) -> Vector2<i32> {
+    let bx = if pos.x.is_finite() {
+        pos.x.floor() as i32
+    } else {
+        0
+    };
+    let bz = if pos.z.is_finite() {
+        pos.z.floor() as i32
+    } else {
+        0
+    };
+    Vector2::new(bx >> 3, bz >> 3)
+}
+
 #[derive(Clone, Copy)]
 struct ChunkCrowdCutoffsSq {
     full: f64,
@@ -3167,10 +3183,11 @@ impl EntityTracker {
                 .read()
                 .unwrap_or_else(PoisonError::into_inner);
             let mv_changed = cache.max_visible != crowd_lod.max_visible_players;
-            let missing_chunk = !cache.per_chunk.is_empty()
+            let missing_chunk = cache.max_visible > 0
+                && !cache.per_chunk.is_empty()
                 && players
                     .iter()
-                    .any(|p| !cache.per_chunk.contains_key(&p.get_entity().chunk_pos.load()));
+                    .any(|p| !cache.per_chunk.contains_key(&crowd_cell(p.get_entity().pos.load())));
             let due = cache.last_tick == i64::MIN
                 || world_age.saturating_sub(cache.last_tick) >= interval
                 || cache.player_count != players.len()
@@ -3210,16 +3227,26 @@ impl EntityTracker {
         }
 
         let mut player_positions = Vec::with_capacity(players.len());
-        let mut occupied_set = FxHashSet::default();
+        let mut cell_accum: FxHashMap<Vector2<i32>, (f64, f64, u32)> = FxHashMap::default();
         for player in players {
             let entity = player.get_entity();
+            let pos = entity.pos.load();
             if player.gamemode.load() != GameMode::Spectator {
-                let pos = entity.pos.load();
                 player_positions.push((pos.x, pos.z));
             }
-            occupied_set.insert(entity.chunk_pos.load());
+            let cell = crowd_cell(pos);
+            let entry = cell_accum.entry(cell).or_insert((0.0, 0.0, 0));
+            entry.0 += pos.x;
+            entry.1 += pos.z;
+            entry.2 = entry.2.saturating_add(1);
         }
-        let occupied_chunks: Vec<Vector2<i32>> = occupied_set.into_iter().collect();
+        let occupied_cells: Vec<(Vector2<i32>, f64, f64)> = cell_accum
+            .into_iter()
+            .map(|(cell, (sx, sz, count))| {
+                let inv = 1.0 / f64::from(count.max(1));
+                (cell, sx * inv, sz * inv)
+            })
+            .collect();
         let max_range_sq = if hide_chunks > 0 {
             let blocks = f64::from(hide_chunks).mul_add(16.0, 16.0);
             blocks * blocks
@@ -3238,11 +3265,9 @@ impl EntityTracker {
         };
         let max_visible = crowd_lod.max_visible_players;
 
-        let computed: Vec<(Vector2<i32>, ChunkCrowdCutoffsSq)> = occupied_chunks
+        let computed: Vec<(Vector2<i32>, ChunkCrowdCutoffsSq)> = occupied_cells
             .par_iter()
-            .map_init(Vec::new, |dists, &chunk| {
-                let cx = f64::from(chunk.x).mul_add(16.0, 8.0);
-                let cz = f64::from(chunk.y).mul_add(16.0, 8.0);
+            .map_init(Vec::new, |dists, &(cell, cx, cz)| {
                 dists.clear();
                 dists.reserve(player_positions.len());
                 for &(px, pz) in &player_positions {
@@ -3254,7 +3279,7 @@ impl EntityTracker {
                     }
                 }
                 let cutoffs = Self::compute_chunk_cutoffs(dists, full_max, half_max, max_visible);
-                (chunk, cutoffs)
+                (cell, cutoffs)
             })
             .collect();
 
@@ -3524,10 +3549,9 @@ impl EntityTracker {
     ) {
         self.ensure_player_slot(player);
         let player_pos = player.get_entity().pos.load();
-        let player_chunk = player.get_entity().chunk_pos.load();
         let player_vd = get_view_distance(player).get() as i32;
         let watched = player.watched_section.load();
-        let vis_cutoff_sq = self.cached_vis_cutoff_sq(player_chunk);
+        let vis_cutoff_sq = self.cached_vis_cutoff_sq(crowd_cell(player_pos));
         for tracked in to_update {
             let entity_chunk = tracked.entity.get_entity().chunk_pos.load();
             if !watched.is_within_distance(entity_chunk.x, entity_chunk.y) {
@@ -3789,7 +3813,7 @@ impl EntityTracker {
                         let cutoffs = if use_chunk_cutoffs {
                             crowd_guard
                                 .per_chunk
-                                .get(&viewer_entity.chunk_pos.load())
+                                .get(&crowd_cell(viewer_pos))
                                 .copied()
                                 .unwrap_or(ChunkCrowdCutoffsSq::UNLIMITED)
                         } else {
@@ -3858,7 +3882,7 @@ impl EntityTracker {
                         let cutoffs = if use_chunk_cutoffs {
                             crowd_guard
                                 .per_chunk
-                                .get(&viewer_entity.chunk_pos.load())
+                                .get(&crowd_cell(viewer_pos))
                                 .copied()
                                 .unwrap_or(ChunkCrowdCutoffsSq::UNLIMITED)
                         } else {
@@ -3976,10 +4000,11 @@ impl EntityTracker {
                     .iter()
                     .map(|player| {
                         let entity = player.get_entity();
+                        let pos = entity.pos.load();
                         let vis_cutoff_sq = if vis_cap_active {
                             crowd_guard
                                 .per_chunk
-                                .get(&entity.chunk_pos.load())
+                                .get(&crowd_cell(pos))
                                 .map_or(f64::INFINITY, |c| c.vis)
                         } else {
                             f64::INFINITY
@@ -3987,7 +4012,7 @@ impl EntityTracker {
                         (
                             entity.entity_id,
                             player.tracker_slot.load(Relaxed),
-                            entity.pos.load(),
+                            pos,
                             player.watched_section.load(),
                             get_view_distance(player).get() as i32,
                             vis_cutoff_sq,
