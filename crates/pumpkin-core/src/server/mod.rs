@@ -69,6 +69,7 @@ mod connection_cache;
 pub(crate) mod debug_profiler;
 pub mod enchantment;
 mod key_store;
+pub mod metrics;
 pub mod perf_profiler;
 pub mod recipe;
 pub mod scheduler;
@@ -194,6 +195,10 @@ pub struct Server {
     pub(crate) debug_profiler: debug_profiler::DebugProfiler,
     /// The metrics recording session driven by `/perf`
     pub perf_profiler: perf_profiler::PerfProfiler,
+    /// Tracks real-time outbound and inbound network byte rates.
+    pub bandwidth: metrics::BandwidthTracker,
+    /// Manages live `/tpsbar` bossbar subscriptions.
+    pub tps_bar: metrics::TpsBarManager,
     /// Random unique Server ID used by Bedrock Edition
     pub server_guid: u64,
     /// Player idle timeout in minutes (0 = disabled)
@@ -214,6 +219,8 @@ pub struct Server {
     #[cfg(test)]
     pub compute_pool: std::sync::LazyLock<Arc<rayon::ThreadPool>>,
     pub management_hub: Arc<crate::net::management::hub::ManagementHub>,
+    /// Proximity voice chat server (Simple Voice Chat compatible).
+    pub voice_server: Arc<crate::voice::VoiceServer>,
     /// Cancelled when this server should stop. A child of [`crate::STOP_INTERRUPT`], so a
     /// process-wide stop reaches it, while an integrated server can stop without ending the
     /// process.
@@ -458,6 +465,8 @@ impl Server {
             chunk_send_budget_bytes: AtomicI64::new(0),
             debug_profiler: debug_profiler::DebugProfiler::new(),
             perf_profiler: perf_profiler::PerfProfiler::default(),
+            bandwidth: metrics::BandwidthTracker::new(),
+            tps_bar: metrics::TpsBarManager::new(),
             tasks: TaskTracker::new(),
             stop_token: crate::STOP_INTERRUPT.child_token(),
             admission_closed: std::sync::RwLock::new(false),
@@ -471,6 +480,7 @@ impl Server {
             world_info_writer: Arc::new(AnvilLevelInfo),
             level_info,
             management_hub,
+            voice_server: crate::voice::VoiceServer::new(),
             available_update: std::sync::OnceLock::new(),
         };
         let server = Arc::new(server);
@@ -1278,7 +1288,11 @@ impl Server {
             advancements.player = Arc::downgrade(&player);
         };
 
-        self.admit_new_player(player, world, config)
+        let added = self.admit_new_player(player, world, config);
+        if let Some((ref player, _)) = added {
+            self.voice_server.on_player_join(player, self);
+        }
+        added
     }
 
     fn admit_new_player(
@@ -1469,6 +1483,8 @@ impl Server {
     }
 
     pub fn remove_player(&self, player: &Player) {
+        self.tps_bar.remove_player(player.gameprofile.id);
+        self.voice_server.on_player_leave(player, self);
         if self.telemetry_config.enabled {
             self.telemetry_sessions.record_leave(player);
         }
@@ -1568,6 +1584,7 @@ impl Server {
 
     pub async fn shutdown(&self) {
         self.stop();
+        self.voice_server.shutdown();
         self.management_hub.broadcast_server_stopping();
 
         server_test_manager::stop_game_tests(self);
@@ -2052,6 +2069,15 @@ impl Server {
             self.flush_pending_block_updates();
             Self::resume_player_flushes(&suspended);
         });
+        if self.voice_server.is_running() {
+            self.voice_server.refresh_spatial_snapshot(self);
+        }
+        if self.tick_count.load(Ordering::Relaxed) % 20 == 0 {
+            self.bandwidth.sample();
+            if !self.tps_bar.is_empty() {
+                self.tps_bar.update_all(self);
+            }
+        }
     }
 
     fn flush_pending_block_updates(&self) {

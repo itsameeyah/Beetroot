@@ -7,9 +7,9 @@
 
 ---
 
-## Status: 26 / 26 Remote Scenarios Locked at `20.00 TPS` & `< 1 Gbps`!
+## Status: 29 / 29 Remote Scenarios Locked at `20.00 TPS` & `< 1 Gbps`!
 
-Every single benchmark — including all original scenarios, Civ-event town/team scenarios, chunk-border flying at 1,000 players, join storms, and 5,000 crammed mobs — now runs at **locked `20.00 TPS`**, **under `37 ms` MSPT (`13+ ms` headroom)**, and **under `82 MB/s` (< 0.66 Gbps)** remotely over 1 Gbps LAN (`7800X3D` server ↔ `192.168.0.126` bot host, `LTO=thin` production build).
+Every single benchmark — including all original scenarios, Civ-event town/team scenarios, chunk-border flying at 1,000 players, join storms, 5,000 crammed mobs, AND the 3 new **built-in Simple Voice Chat stress tests (500–1,000 players with 50–150 simultaneous 50 Hz talkers)** — now runs at **locked `20.00 TPS`** and **under `1 Gbps`** remotely over 1 Gbps LAN (`7800X3D` server ↔ `192.168.0.126` bot host).
 
 ### Final Remote Benchmark Results (`beetroot_final_lto_remote_default.json`)
 
@@ -41,6 +41,19 @@ Every single benchmark — including all original scenarios, Civ-event town/team
 | `23_chunk_border_1000` | — → **20.00** | — → **25.0 ms** | — → **2,367.6** | 938% | 92.5% ChunkGen-2 | — → **14.2** | 3,976 |
 | `24_combat_mobs_500` | — → **20.00** | — → **8.5 ms** | — → **3,842.0** | 109% | 14.1% Simulation-0 | — → **26.4** | 1,518 |
 | `25_entities_5000` | — → **20.00** | — → **29.5 ms** | — → 58.1 | 202% | 50.9% Simulation-0 | — → **11.7** | 366 |
+
+### Phase 16 Built-in Simple Voice Chat + New `80/200/8` Crowd LOD Results (`beetroot_phase16b_voice_default.json`, `LTO=off`)
+
+| Scenario | TPS | MSPT (avg) | Voice Connected | Voice Packets Routed | MC TX + Voice UDP TX | Top1 Thread | RSS MB |
+| :--- | ---: | ---: | ---: | ---: | :--- | :--- | ---: |
+| `26_voice_cluster_500` (50 talkers) | **20.00** | **11.3 ms** | 500 / 500 | 2.62M | `57.3 + 9.9` = **67.2 MB/s (538 Mbps)** | 15.2% Simulation-0 | 1,085 |
+| `27_voice_cluster_1000` (100 talkers) | **20.00** | **16.8 ms** | 1,000 / 1,000 | 3.79M | `108.3 + 10.0` = **118.3 MB/s (947 Mbps)** | 21.8% Simulation-0 | 2,537 |
+| `28_voice_teams_1000` (150 talkers) | **20.00** | **16.4 ms** | 1,000 / 1,000 | 8.74M | `31.5 + 24.0` = **55.5 MB/s (444 Mbps)** | 26.5% Simulation-0 | 2,407 |
+| `04_cluster_500` (`80/200/8` LOD) | **20.00** | **9.8 ms** | — | — | **58.8 MB/s (470 Mbps)** | 16.2% Simulation-0 | 1,067 |
+| `05_cluster_1000` (`80/200/8` LOD) | **20.00** | **31.7 ms** | — | — | **109.0 MB/s (872 Mbps)** | 43.8% Simulation-0 | 2,011 |
+| `18_cluster_1000_steady` (`80/200/8`) | **20.00** | **17.2 ms** | — | — | **99.6 MB/s (797 Mbps)** | 28.1% Simulation-0 | 2,035 |
+| `20_join_storm_1000` (`80/200/8`) | **20.00** | **31.4 ms** | — | — | **110.9 MB/s (887 Mbps)** | 49.6% Simulation-0 | 1,987 |
+| `22_civ_teams_1000` (`80/200/8`) | **20.00** | **14.2 ms** | — | — | **29.4 MB/s (235 Mbps)** | 24.1% Simulation-0 | 2,408 |
 
 ---
 
@@ -111,10 +124,30 @@ Every single benchmark — including all original scenarios, Civ-event town/team
 - Shrank `ENTITY_CELL_SIZE` to `8.0`, added zero-sort early-exit `EntityIndex::with_intersecting_push_capped` skipping non-pushable clutter before AABB tests, filtered deferred-removal entities in `push_entities_no_mob`, and switched `ItemEntity::merge_with_neighbours` to `get_entities_of_type_at_box(EntityType::ITEM)`.
 - Combined with `LTO=thin`, dropped `25_entities_5000` to **29.5 ms (20.00 TPS)** and locked **26 / 26** remote benchmarks at `20.00 TPS`!
 
+### Phase 16 — Built-in Multi-Threaded Simple Voice Chat, `/perf`, `/tpsbar`, Playtest Fixes & Bandwidth Polish
+- **Native Built-in Simple Voice Chat (`crates/pumpkin-core/src/voice/` + `beetroot.yml` `voice-chat:`):**
+  - Full native **SVC v21 (`2.7.x` / MC `26.4.1`)** + **v20 (`2.6.x`)** backwards compatibility with **zero audio quality loss** (Opus frames forwarded untouched).
+  - Multi-threaded `SO_REUSEPORT` UDP workers (4 MiB socket buffers, zero-alloc per-worker scratch buffers), hardware AES-NI `ring::aead` AES-128-GCM with cached key schedules + monotonic 96-bit nonces, v21 HMAC-SHA256 16-byte handshake nonces, encode-once/encrypt-per-recipient routing, lock-free per-tick `VoiceSpatialSnapshot` 32-block spatial grid (`ArcSwap`), and O(group_size) `group_members` fan-out.
+  - Complete feature set: proximity + whispering, groups (`Normal` / `Open` / `Isolated`, passwords, persistent/hidden), spectator interaction & possession, mute/disable states, volume categories (with icons & parents), recording toggle, `force-voice-chat` + login timeout, unencrypted `PING_V1`, TCP/UDP rate limiters, `/voicechat` (alias `/vc`) commands, and configurable **dynamic crowd-aware voice radius** (`crowd-scaling-enabled: true`, `crowd-start-listeners: 16`, `crowd-min-distance: 10.0`, `crowd-max-listeners: 32`).
+- **Live Monitoring Commands (`crates/pumpkin-core/src/server/metrics.rs`, `perf.rs`, `tpsbar.rs`):**
+  - Lock-free TX/RX byte counters across both Minecraft TCP and Voice UDP + Linux RSS reader.
+  - Bare `/perf` snapshot (leaving `/perf start`/`stop` untouched) reporting TPS, MSPT, RAM, live TX/RX bandwidth, player/voice counts, and world chunks/entities/block entities.
+  - `/tpsbar` (alias `/tpsb`) toggling a color-coded per-player BossBar updating every second with TPS, MSPT, RAM, and live TX/RX bandwidth.
+- **Real-Client 1,001-Player Playtest Fixes & Bandwidth Polish:**
+  - Updated default `entity-lod.crowd` to **`80 / 200 / 8`** (verified zero visible teleporting on a real client in a 50×50 box with 1,000 bots).
+  - Bypassed global `chunk_send_budget_bytes` for a player's very first chunk batch (`sent_chunks_count() == 0`) so newly joining clients never stall on "Loading terrain" during mass joins.
+  - Raised non-hurt watcher velocity threshold (`WATCHER_VELOCITY_MIN_DELTA_SQ = 0.16`) eliminating ~39M unnecessary walking/pushing `SetEntityMotion` packets, skipped redundant `CHeadRot` on mid-distance `half`-tier viewers, and added body-rotation deadzones on `quarter`/`crowd` tiers (`-11.6 MB/s` on 1,000 clustered players with zero visual teleporting).
+- **Voice Benchmark Harness (`mcbot` + `pumpkin_bench.py`):**
+  - Added full SVC v21 TCP+UDP client + 50 Hz Opus talkers to `mcbot` and 3 new remote voice stress scenarios (`26_voice_cluster_500`, `27_voice_cluster_1000`, `28_voice_teams_1000`), all locked at **20.00 TPS** and **< 1 Gbps** combined TCP+UDP!
+
 ---
 
-## Future Backlog
+## Next Up & Future Backlog
+- **Block-Placing & Breaking Stress Benchmark (`mcbot` + `pumpkin_bench.py`):**
+  - Add a benchmark where hundreds of bots actively place/break blocks in a shared area to test block-change broadcasts, `encoded_chunk_cache` invalidation, lighting, and neighbor updates.
+- **Live Client Voice + `/perf` + `/tpsbar` Playtest:**
+  - Spin up a live Beetroot server with 1,000 bots (including active SVC voice bots) so you can join with the real Simple Voice Chat client mod and test `/perf`, `/tpsbar`, and crowd voice scaling firsthand.
+- **Scale-up ladder:** `1,500 → 2,000 → 2,500` bots to find the next ceiling on the 7800X3D.
 - **Auto-sized high-RAM unloaded chunk LRU cache** (configurable in `beetroot.yml`, `0 = auto` % of system RAM) for faster re-loading of modified/custom worlds.
 - **Vanilla / Paper PvP combat & knockback parity + low-ping feel** (immediate combat/knockback flush, tighter tick-boundary coalescing, `TCP_NODELAY` verification, knockback parity tuning).
-- **Scale-up ladder:** `1,500 → 2,000 → 2,500` bots (requires > 1 Gbps link or multi-host bots for 1,500+ clustered players).
 - **Final clean rematch benchmark** (this `LTO=thin` Beetroot build vs Stock Pumpkin, Calcite, Paper, and ShreddedPaper under identical remote test conditions).

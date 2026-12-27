@@ -3665,10 +3665,12 @@ impl Player {
             }
         }
 
-        let chunk_budget = (pumpkin_config::beetroot::get()
-            .networking
-            .max_chunk_send_mb_per_sec
-            > 0)
+        let initial_spawn_priority = sender.sent_chunks_count() == 0;
+        let chunk_budget = (!initial_spawn_priority
+            && pumpkin_config::beetroot::get()
+                .networking
+                .max_chunk_send_mb_per_sec
+                > 0)
             .then_some(&server.chunk_send_budget_bytes);
         if matches!(self.client.as_ref(), ClientPlatform::SimulatedPlayer(_))
             || self
@@ -3676,7 +3678,8 @@ impl Player {
                 .java()
                 .is_some_and(crate::net::java::JavaClient::is_chunk_queue_congested)
             || chunk_budget.is_some_and(|budget| budget.load(Ordering::Relaxed) <= 0)
-            || remaining_chunks.is_some_and(|rem| rem.load(Ordering::Relaxed) <= 0)
+            || (!initial_spawn_priority
+                && remaining_chunks.is_some_and(|rem| rem.load(Ordering::Relaxed) <= 0))
         {
             return None;
         }
@@ -3690,7 +3693,9 @@ impl Player {
         };
         let view_distance = self.watched_section.load().view_distance;
         let batch = sender.prepare_batch(&world.level, player_chunk, view_distance, epoch, version);
-        if let (Some(rem), Some(batch)) = (remaining_chunks, batch.as_ref()) {
+        if !initial_spawn_priority
+            && let (Some(rem), Some(batch)) = (remaining_chunks, batch.as_ref())
+        {
             let count = isize::try_from(batch.chunks.len()).unwrap_or(isize::MAX);
             rem.fetch_sub(count, Ordering::Relaxed);
         }
@@ -3929,13 +3934,21 @@ impl Player {
         if let Some(batch) = prepared_batch {
             match self.client.as_ref() {
                 ClientPlatform::Java(_) => 'java_chunk_batch: {
-                    let chunk_budget = (pumpkin_config::beetroot::get()
+                    let mut chunk_budget = (pumpkin_config::beetroot::get()
                         .networking
                         .max_chunk_send_mb_per_sec
                         > 0)
                         .then_some(&server.chunk_send_budget_bytes);
                     if chunk_budget.is_some_and(|budget| budget.load(Ordering::Relaxed) <= 0) {
-                        break 'java_chunk_batch;
+                        let initial_spawn_priority = self
+                            .chunk_sender
+                            .try_lock()
+                            .is_ok_and(|s| s.sent_chunks_count() == 0);
+                        if initial_spawn_priority {
+                            chunk_budget = None;
+                        } else {
+                            break 'java_chunk_batch;
+                        }
                     }
                     let mut batch = batch;
                     let cancelled = if server.plugin_manager.has_chunk_send_handlers()

@@ -67,6 +67,7 @@ pub mod telemetry;
 #[cfg(test)]
 mod test_support;
 pub mod update_checker;
+pub mod voice;
 pub mod world;
 
 pub const GIT_HASH: &str = env!("GIT_HASH");
@@ -542,6 +543,7 @@ impl PumpkinServer {
 
         self.server.start_telemetry();
         self.server.start_update_checker();
+        self.server.voice_server.start(&self.server);
         self.server.management_hub.broadcast_server_started();
 
         while !SHOULD_STOP.load(Ordering::Relaxed) {

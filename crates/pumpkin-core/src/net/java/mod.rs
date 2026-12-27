@@ -496,6 +496,7 @@ impl JavaClient {
                 return Err(TextComponent::text(text));
             }
         };
+        crate::server::metrics::record_rx_bytes(packet.payload.len() + 2);
         self.last_packet_time.store(Instant::now());
 
         if !self.packet_limiter.check_packet() {
@@ -1771,6 +1772,15 @@ impl JavaClient {
                     if let Ok(brand) = brand_slice.get_str_bounded_borrowed(256) {
                         self.brand.store(Arc::new(Some(brand.to_string())));
                     }
+                } else if channel_str.starts_with("voicechat:")
+                    && server.voice_server.is_running()
+                {
+                    server.voice_server.handle_custom_payload(
+                        player,
+                        server,
+                        &channel_str,
+                        payload.data,
+                    );
                 }
             }
             id if id == SRecipeBookChangeSettings::to_id(version) => {

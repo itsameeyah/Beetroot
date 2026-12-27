@@ -26,9 +26,12 @@ pub struct PendingPlayerVelocity {
 /// Most ticks a Bedrock motion and the answering `PlayerAuthInput` take together.
 const MAX_ROUND_TRIP_TICKS: u32 = 9;
 const RESIDUAL_HISTORY: usize = MAX_ROUND_TRIP_TICKS as usize + 1;
-/// Minimum squared velocity delta (`0.05` blocks/tick) before broadcasting a non-hurt
-/// player velocity update to Java watchers, suppressing crowd-nudge packet spam.
-const WATCHER_VELOCITY_MIN_DELTA_SQ: f64 = 0.0025;
+/// Minimum squared velocity delta (`0.40` blocks/tick) before broadcasting a non-hurt
+/// player velocity update to Java watchers. Normal walking (`~0.215` b/t), sprinting
+/// (`~0.28` b/t), and crowd nudges are driven smoothly by `CUpdateEntityPos`/`PosRot`
+/// on remote Java players, whereas server impulses (knockback, explosions, wind charges,
+/// riptide) go through `sync_velocity` and always broadcast immediately.
+const WATCHER_VELOCITY_MIN_DELTA_SQ: f64 = 0.16;
 
 #[inline]
 fn should_broadcast_player_velocity(velocity: Vector3<f64>, last_sent: Vector3<f64>) -> bool {

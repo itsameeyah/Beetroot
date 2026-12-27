@@ -786,6 +786,7 @@ async fn write_ready_frames<W: AsyncWrite + Unpin + Send + 'static>(
             }
             return None;
         }
+        crate::server::metrics::record_tx_bytes(frame.len());
 
         let written_bytes: usize = returned_batch.iter().map(|packet| packet.reserved).sum();
         decrement_pending_bytes(&ctx.pending_bytes, written_bytes);

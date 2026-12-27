@@ -78,6 +78,10 @@ md5.workspace = true
 hmac.workspace = true
 sha2.workspace = true
 
+# built-in simple voice chat
+ring = "0.17"
+socket2 = "0.6"
+
 base64.workspace = true
 
 # logging

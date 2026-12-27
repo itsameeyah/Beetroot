@@ -94,8 +94,10 @@ mod tick;
 mod time;
 mod title;
 mod tps;
+mod tpsbar;
 mod transfer;
 mod trigger;
+mod voicechat;
 mod waypoint;
 mod weather;
 mod whitelist;
@@ -168,6 +170,7 @@ pub fn default_dispatcher(
     me::register(&mut dispatcher, registry);
     msg::register(&mut dispatcher, registry);
     tps::register(&mut dispatcher, registry);
+    tpsbar::register(&mut dispatcher, registry);
     transfer::register(&mut dispatcher, registry);
     gamemode::register(&mut dispatcher, registry);
     defaultgamemode::register(&mut dispatcher, registry);
@@ -195,6 +198,7 @@ pub fn default_dispatcher(
     gamerule::register(&mut dispatcher, registry);
     stopsound::register(&mut dispatcher, registry);
     waypoint::register(&mut dispatcher, registry);
+    voicechat::register(&mut dispatcher, registry);
     raid::register(&mut dispatcher, registry);
     deop::register(&mut dispatcher, registry);
     kick::register(&mut dispatcher, registry);

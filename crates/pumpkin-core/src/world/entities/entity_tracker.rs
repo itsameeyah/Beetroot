@@ -188,6 +188,11 @@ enum TierDeltaChoice {
     Absolute,
 }
 
+fn packed_angle_diff(a: u8, b: u8) -> u8 {
+    let d = a.wrapping_sub(b);
+    d.min(d.wrapping_neg())
+}
+
 fn compute_tier_delta(
     anchor: Option<TierAnchor>,
     q_now: (i64, i64, i64),
@@ -195,6 +200,7 @@ fn compute_tier_delta(
     pitch: u8,
     head: u8,
     include_head_rot: bool,
+    rot_deadzone: u8,
 ) -> TierDeltaChoice {
     let Some(prev) = anchor else {
         return TierDeltaChoice::Absolute;
@@ -203,7 +209,12 @@ fn compute_tier_delta(
     let q_dy = q_now.1 - prev.q_y;
     let q_dz = q_now.2 - prev.q_z;
     let pos_changed = q_dx != 0 || q_dy != 0 || q_dz != 0;
-    let body_rot_changed = yaw != prev.yaw || pitch != prev.pitch;
+    let body_rot_changed = if rot_deadzone == 0 {
+        yaw != prev.yaw || pitch != prev.pitch
+    } else {
+        packed_angle_diff(yaw, prev.yaw) >= rot_deadzone
+            || packed_angle_diff(pitch, prev.pitch) >= rot_deadzone
+    };
     let head_changed = include_head_rot && head != prev.head;
     if !pos_changed && !body_rot_changed && !head_changed {
         return TierDeltaChoice::None;
@@ -244,9 +255,18 @@ fn encode_tier_delta_batch(
     head: u8,
     on_ground: bool,
     include_head_rot: bool,
+    rot_deadzone: u8,
     meta_bytes: Option<&Bytes>,
 ) -> Option<EncodedJavaBatch> {
-    let choice = compute_tier_delta(*anchor, q_now, yaw, pitch, head, include_head_rot);
+    let choice = compute_tier_delta(
+        *anchor,
+        q_now,
+        yaw,
+        pitch,
+        head,
+        include_head_rot,
+        rot_deadzone,
+    );
     let now_anchor = TierAnchor::from_quantized(q_now, yaw, pitch, head);
     let id = VarInt(entity_id);
     let mut raw = Vec::with_capacity(3);
@@ -277,7 +297,26 @@ fn encode_tier_delta_batch(
             if head_changed {
                 push_encoded_java_packet(&mut raw, &CHeadRot::new(id, head));
             }
-            *anchor = Some(now_anchor);
+            *anchor = Some(TierAnchor {
+                q_x: now_anchor.q_x,
+                q_y: now_anchor.q_y,
+                q_z: now_anchor.q_z,
+                yaw: if body_rot_changed {
+                    yaw
+                } else {
+                    anchor.map_or(yaw, |prev| prev.yaw)
+                },
+                pitch: if body_rot_changed {
+                    pitch
+                } else {
+                    anchor.map_or(pitch, |prev| prev.pitch)
+                },
+                head: if head_changed {
+                    head
+                } else {
+                    anchor.map_or(head, |prev| prev.head)
+                },
+            });
         }
         TierDeltaChoice::Absolute => {
             push_encoded_java_packet(
@@ -1087,7 +1126,8 @@ impl TrackedEntity {
                         pitch,
                         head,
                         on_ground,
-                        true,
+                        false,
+                        0,
                         meta_bytes.as_ref(),
                     );
                 }
@@ -1105,6 +1145,7 @@ impl TrackedEntity {
                         head,
                         on_ground,
                         false,
+                        8,
                         meta_bytes.as_ref(),
                     );
                 }
@@ -1122,6 +1163,7 @@ impl TrackedEntity {
                         head,
                         on_ground,
                         false,
+                        16,
                         meta_bytes.as_ref(),
                     );
                 }
@@ -4486,7 +4528,7 @@ mod tests {
             let head = (step * 9) as u8;
 
             if step % 2 == 0 {
-                match compute_tier_delta(half_anchor, q_now, yaw, 0, head, true) {
+                match compute_tier_delta(half_anchor, q_now, yaw, 0, head, true, 0) {
                     TierDeltaChoice::Delta {
                         delta: Some(d),
                         body_rot_changed,
@@ -4504,7 +4546,7 @@ mod tests {
             }
 
             if step % 4 == 0 {
-                match compute_tier_delta(quarter_anchor, q_now, yaw, 0, head, false) {
+                match compute_tier_delta(quarter_anchor, q_now, yaw, 0, head, false, 0) {
                     TierDeltaChoice::Delta {
                         delta: Some(d),
                         body_rot_changed,
@@ -4533,7 +4575,7 @@ mod tests {
             encode_pos(pos.z),
         );
         assert_eq!(
-            compute_tier_delta(half_anchor, jumped, 0, 0, 0, true),
+            compute_tier_delta(half_anchor, jumped, 0, 0, 0, true, 0),
             TierDeltaChoice::Absolute
         );
     }
