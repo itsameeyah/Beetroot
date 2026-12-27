@@ -2362,6 +2362,7 @@ impl LivingEntity {
         world.broadcast_editioned(&je_packet, &be_packet);
     }
 
+    #[expect(clippy::too_many_lines)]
     fn tick_movement(&self, caller: &dyn EntityBase) {
         if let Some(mob) = caller.get_mob() {
             mob.before_mob_ai_step();
@@ -2394,6 +2395,10 @@ impl LivingEntity {
 
         self.movement_input.store(movement_input);
 
+        let ear_active = caller
+            .get_mob()
+            .is_none_or(|mob| mob.get_mob_entity().is_activation_active(mob));
+
         if caller.is_immobile() {
             self.jumping.store(false, Relaxed);
             let input = self.movement_input.load();
@@ -2402,8 +2407,12 @@ impl LivingEntity {
             && !mob.get_mob_entity().is_no_ai()
             && !client_controlled
         {
-            // Prepare old motion before controllers produce this tick's inputs.
-            mob.get_mob_entity().server_ai_step(mob, caller);
+            if ear_active {
+                // Prepare old motion before controllers produce this tick's inputs.
+                mob.get_mob_entity().server_ai_step(mob, caller);
+            } else {
+                self.no_action_time.fetch_add(1, Relaxed);
+            }
         }
 
         if self.jumping.load(SeqCst) && should_swim_in_fluids {
@@ -2456,7 +2465,9 @@ impl LivingEntity {
             caller.damage(caller, 1.0, DamageType::IN_WALL);
         }
 
-        self.push_entities(caller);
+        if ear_active {
+            self.push_entities(caller);
+        }
 
         if caller.is_sensitive_to_water() && self.entity.is_in_water_or_rain() {
             caller.damage(caller, 1.0, DamageType::DROWN);
@@ -2470,12 +2481,21 @@ impl LivingEntity {
         }
 
         if let Some(mob) = caller.get_mob() {
-            mob.mob_ai_step();
-            crate::entity::mob::pick_up_nearby_items(mob);
+            if ear_active {
+                mob.mob_ai_step();
+                crate::entity::mob::pick_up_nearby_items(mob);
+            }
             if mob.ticks_body_rotation() {
                 mob.tick_body_rotation(mob);
             }
         }
+    }
+
+    fn mob_uses_custom_push(entity_type: &'static EntityType) -> bool {
+        entity_type == &EntityType::WARDEN
+            || entity_type == &EntityType::SULFUR_CUBE
+            || entity_type == &EntityType::IRON_GOLEM
+            || entity_type == &EntityType::PARROT
     }
 
     fn push_entities_no_mob(
@@ -2565,9 +2585,10 @@ impl LivingEntity {
         let entity_bb = self.entity.bounding_box.load();
         let has_teams = world.scoreboard_has_teams();
 
-        // Players never invoke `mob.do_push(&Arc<dyn EntityBase>)`, so query and push via
+        // Only warden, sulfur cube, and iron golem override `do_push`, and only
+        // parrot overrides `can_push_entity`. All other mobs and players push via
         // borrowed slot indices with zero `Arc::clone` / `Arc::drop` traffic.
-        if dyn_self.get_mob().is_none() {
+        if dyn_self.get_mob().is_none() || !Self::mob_uses_custom_push(self.entity.entity_type) {
             self.push_entities_no_mob(dyn_self, &world, &entity_bb, has_teams);
             return;
         }

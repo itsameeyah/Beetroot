@@ -11,6 +11,7 @@ mod attribute;
 mod ban;
 mod banip;
 mod banlist;
+mod beetroot;
 mod bossbar;
 mod clear;
 mod clone;
@@ -115,6 +116,7 @@ pub fn default_dispatcher(
 
     say::register(&mut dispatcher, registry);
     banlist::register(&mut dispatcher, registry);
+    beetroot::register(&mut dispatcher, registry);
     difficulty::register(&mut dispatcher, registry);
     debug::register(&mut dispatcher, registry);
     dialog::register(&mut dispatcher, registry);

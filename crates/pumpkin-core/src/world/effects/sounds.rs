@@ -1,10 +1,9 @@
 //! Sound packets sent from `World` to nearby players.
 
 use crate::world::World;
-use crate::world::chunker::is_within_chebyshev_distance;
 use crate::{
-    entity::{EntityBase, player::Player},
-    net::ClientPlatform,
+    entity::player::Player,
+    net::{ClientPlatform, java::JavaClient},
 };
 use pumpkin_data::sound::{Sound, SoundCategory};
 use pumpkin_protocol::codec::data_component::data_to_proto_sound;
@@ -149,14 +148,13 @@ impl World {
         };
         let chunk_pos = BlockPos::floored_v(*position).chunk_position();
 
-        for player in self.players.load().iter() {
-            if is_within_chebyshev_distance(chunk_pos, player.get_entity().chunk_pos.load(), 1)
-                && let ClientPlatform::Bedrock(client) = player.client.as_ref()
+        self.for_each_player_in_chunk_radius(chunk_pos, 1, |player| {
+            if let ClientPlatform::Bedrock(client) = player.client.as_ref()
                 && let Ok(data) = client.serialize_packet(&packet)
             {
                 client.try_enqueue_packet(data);
             }
-        }
+        });
     }
 
     pub fn play_sound_expect(
@@ -196,14 +194,36 @@ impl World {
         let audible_chunks = f64::from(volume.max(1.0)).ceil() as i32;
         let chunk_pos = BlockPos::floored_v(*position).chunk_position();
 
-        let players = self.players.load();
-        let recipients = players.iter().filter(|p| {
-            let center = p.get_entity().chunk_pos.load();
-            // If the sound reaches their chunk, send it!
-            is_within_chebyshev_distance(chunk_pos, center, audible_chunks)
+        let mut packet_data = None;
+        let mut encode_failed = false;
+        self.for_each_player_in_chunk_radius(chunk_pos, audible_chunks, |p| {
+            if encode_failed {
+                return;
+            }
+            let ClientPlatform::Java(java_client) = p.client.as_ref() else {
+                return;
+            };
+            let data = match &packet_data {
+                Some(data) => data,
+                None => match JavaClient::encode_packet(&packet) {
+                    Ok(data) => packet_data.insert(data),
+                    Err(pumpkin_protocol::ser::WritingError::UnsupportedVersion(_)) => {
+                        encode_failed = true;
+                        return;
+                    }
+                    Err(err) => {
+                        tracing::error!(
+                            "Failed to serialize packet {}: {}",
+                            std::any::type_name::<CSoundEffect>(),
+                            err
+                        );
+                        encode_failed = true;
+                        return;
+                    }
+                },
+            };
+            java_client.try_enqueue_packet(data.clone());
         });
-
-        Self::broadcast_java_players(&packet, recipients);
     }
 
     pub fn play_sound_raw_expect(
@@ -221,18 +241,37 @@ impl World {
         let audible_chunks = f64::from(volume.max(1.0)).ceil() as i32;
         let chunk_pos = BlockPos::floored_v(*position).chunk_position();
 
-        let players = self.players.load();
-        let recipients = players.iter().filter(|p| {
-            // Skip the expected player
-            if p.gameprofile.id == player.gameprofile.id {
-                return false;
+        let excluded_id = player.gameprofile.id;
+        let mut packet_data = None;
+        let mut encode_failed = false;
+        self.for_each_player_in_chunk_radius(chunk_pos, audible_chunks, |p| {
+            if encode_failed || p.gameprofile.id == excluded_id {
+                return;
             }
-
-            let center = p.get_entity().chunk_pos.load();
-            is_within_chebyshev_distance(chunk_pos, center, audible_chunks)
+            let ClientPlatform::Java(java_client) = p.client.as_ref() else {
+                return;
+            };
+            let data = match &packet_data {
+                Some(data) => data,
+                None => match JavaClient::encode_packet(&packet) {
+                    Ok(data) => packet_data.insert(data),
+                    Err(pumpkin_protocol::ser::WritingError::UnsupportedVersion(_)) => {
+                        encode_failed = true;
+                        return;
+                    }
+                    Err(err) => {
+                        tracing::error!(
+                            "Failed to serialize packet {}: {}",
+                            std::any::type_name::<CSoundEffect>(),
+                            err
+                        );
+                        encode_failed = true;
+                        return;
+                    }
+                },
+            };
+            java_client.try_enqueue_packet(data.clone());
         });
-
-        Self::broadcast_java_players(&packet, recipients);
     }
 
     pub(crate) fn play_block_toggle_sound(&self, sound: Sound, position: BlockPos) {

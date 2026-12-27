@@ -3860,7 +3860,12 @@ impl Player {
         };
 
         let view_distance = self.watched_section.load().view_distance;
-        let prepared_batch = if matches!(self.client.as_ref(), ClientPlatform::SimulatedPlayer(_)) {
+        let prepared_batch = if matches!(self.client.as_ref(), ClientPlatform::SimulatedPlayer(_))
+            || self
+                .client
+                .java()
+                .is_some_and(crate::net::java::JavaClient::is_chunk_queue_congested)
+        {
             None
         } else {
             self.chunk_sender.try_lock().ok().and_then(|mut sender| {

@@ -86,45 +86,99 @@ impl TargetMatch {
                 .load()
                 .squared_distance_to_vec(&area.origin)
         };
-        let player = self
+        let player: Option<(f64, Arc<dyn EntityBase>)> = self
             .matches(&EntityType::PLAYER)
             .then(|| {
-                let players = if area.players_anywhere {
-                    world.players.load_full().to_vec()
-                } else {
-                    world.get_players_at_box(&area.area)
-                };
-                players
-                    .into_iter()
-                    .filter(|player| {
-                        let accepted = accept(player.as_ref());
-                        if accepted && area.players_anywhere {
-                            entity_islands::check_reached(player.entity_id());
+                let mut best: Option<(f64, Arc<crate::entity::player::Player>)> = None;
+                if area.players_anywhere {
+                    let horiz_x = (area.area.max.x - area.origin.x)
+                        .max(area.origin.x - area.area.min.x);
+                    let horiz_z = (area.area.max.z - area.origin.z)
+                        .max(area.origin.z - area.area.min.z);
+                    let base_radius = horiz_x.max(horiz_z);
+                    if base_radius > 0.0 {
+                        let search_radius = (base_radius
+                            * f64::from(
+                                pumpkin_data::data_component_impl::MobVisibilityImpl::MAX_VISIBILITY,
+                            ))
+                        .max(2.0);
+                        world.for_each_player_in_radius(
+                            area.origin,
+                            search_radius,
+                            |player, dist_sq| {
+                                if best
+                                    .as_ref()
+                                    .is_some_and(|(best_dist_sq, _)| dist_sq >= *best_dist_sq)
+                                {
+                                    return;
+                                }
+                                if accept(player.as_ref()) {
+                                    entity_islands::check_reached(player.entity_id());
+                                    best = Some((dist_sq, player.clone()));
+                                }
+                            },
+                        );
+                    } else {
+                        let players = world.players.load();
+                        for player in players.iter() {
+                            let dist_sq = dist(player.as_ref());
+                            if best
+                                .as_ref()
+                                .is_some_and(|(best_dist_sq, _)| dist_sq >= *best_dist_sq)
+                            {
+                                continue;
+                            }
+                            if accept(player.as_ref()) {
+                                entity_islands::check_reached(player.entity_id());
+                                best = Some((dist_sq, player.clone()));
+                            }
                         }
-                        accepted
-                    })
-                    .min_by(|a, b| dist(a.as_ref()).total_cmp(&dist(b.as_ref())))
-                    .map(|player| player as Arc<dyn EntityBase>)
+                    }
+                } else {
+                    for player in world.get_players_at_box(&area.area) {
+                        let dist_sq = dist(player.as_ref());
+                        if best
+                            .as_ref()
+                            .is_some_and(|(best_dist_sq, _)| dist_sq >= *best_dist_sq)
+                        {
+                            continue;
+                        }
+                        if accept(player.as_ref()) {
+                            best = Some((dist_sq, player));
+                        }
+                    }
+                }
+                best.map(|(dist_sq, player)| (dist_sq, player as Arc<dyn EntityBase>))
             })
             .flatten();
         if self.is_player() {
-            return player;
+            return player.map(|(_, player)| player);
         }
         // The spatial index keeps list order, so ties go to the first like vanilla.
-        let entity = world
-            .get_entities_of_type_at_box(&area.area, |entity_type| self.matches(entity_type))
-            .into_iter()
-            .filter(|entity| accept(entity.as_ref()))
-            .min_by(|a, b| dist(a.as_ref()).total_cmp(&dist(b.as_ref())));
-        match (player, entity) {
-            (Some(player), Some(entity)) => {
-                Some(if dist(player.as_ref()) <= dist(entity.as_ref()) {
+        let mut best_entity: Option<(f64, Arc<dyn EntityBase>)> = None;
+        for entity in
+            world.get_entities_of_type_at_box(&area.area, |entity_type| self.matches(entity_type))
+        {
+            let dist_sq = dist(entity.as_ref());
+            if best_entity
+                .as_ref()
+                .is_some_and(|(best_dist_sq, _)| dist_sq >= *best_dist_sq)
+            {
+                continue;
+            }
+            if accept(entity.as_ref()) {
+                best_entity = Some((dist_sq, entity));
+            }
+        }
+        match (player, best_entity) {
+            (Some((player_dist_sq, player)), Some((entity_dist_sq, entity))) => Some(
+                if player_dist_sq <= entity_dist_sq {
                     player
                 } else {
                     entity
-                })
-            }
-            (player, entity) => player.or(entity),
+                },
+            ),
+            (player, entity) => player.or(entity).map(|(_, found)| found),
         }
     }
 }

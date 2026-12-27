@@ -351,6 +351,37 @@ impl JavaClient {
         out.extend_from_slice(raw_packet);
     }
 
+    /// Returns `true` when pending outbound bytes have reached the soft
+    /// movement backpressure cap (`networking.max-pending-movement-kb`).
+    #[must_use]
+    pub fn is_movement_queue_congested(&self) -> bool {
+        let max_move_bytes = pumpkin_config::beetroot::get()
+            .networking
+            .max_pending_movement_kb
+            .saturating_mul(1024);
+        max_move_bytes > 0 && self.pending_bytes.load(Ordering::Relaxed) >= max_move_bytes
+    }
+
+    /// Returns `true` when pending outbound bytes have reached the soft
+    /// chunk backpressure cap (`networking.max-pending-chunk-kb`).
+    #[must_use]
+    pub fn is_chunk_queue_congested(&self) -> bool {
+        let max_chunk_bytes = pumpkin_config::beetroot::get()
+            .networking
+            .max_pending_chunk_kb
+            .saturating_mul(1024);
+        max_chunk_bytes > 0 && self.pending_bytes.load(Ordering::Relaxed) >= max_chunk_bytes
+    }
+
+    /// Enqueues a non-critical movement, velocity, or head-rotation packet
+    /// unless the client's outbound queue is over `max_pending_movement_kb`.
+    pub fn try_enqueue_movement_packet_data(&self, data: Bytes) -> bool {
+        if self.is_movement_queue_congested() {
+            return false;
+        }
+        self.try_enqueue_packet_data(data)
+    }
+
     /// Fast-path enqueue for already wire-framed concatenated packets.
     ///
     /// Callers must only use this when [`Self::has_packet_sent_handlers`] is `false`
@@ -358,6 +389,9 @@ impl JavaClient {
     /// when compression is enabled.
     pub fn try_enqueue_pre_framed_batch(&self, framed_batch: Bytes) -> bool {
         if self.close_token.is_cancelled() || framed_batch.is_empty() {
+            return false;
+        }
+        if self.is_movement_queue_congested() {
             return false;
         }
         let Some(byte_len) = self.reserve_bytes(framed_batch.len()) else {

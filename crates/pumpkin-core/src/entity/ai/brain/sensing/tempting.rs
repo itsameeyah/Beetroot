@@ -7,7 +7,6 @@ use pumpkin_data::tag::{self, Taggable};
 use super::super::BrainTick;
 use super::super::memory::{MemoryModuleId, types};
 use super::Sensor;
-use crate::entity::EntityBase;
 use crate::entity::ai::target_predicate::TargetPredicate;
 use crate::entity::mob::Mob;
 use crate::entity::player::Player;
@@ -50,28 +49,36 @@ impl Sensor for TemptingSensor {
     fn do_tick(&mut self, tick: &mut BrainTick<'_>) {
         let mob = tick.mob;
         let living = &mob.get_mob_entity().living_entity;
+        let tempt_range = living.get_attribute_value(&Attributes::TEMPT_RANGE);
         let targeting = TargetPredicate::create_non_attackable()
             .ignore_visibility()
-            .set_base_max_distance(living.get_attribute_value(&Attributes::TEMPT_RANGE));
+            .set_base_max_distance(tempt_range);
+        let search_radius = (tempt_range
+            * f64::from(pumpkin_data::data_component_impl::MobVisibilityImpl::MAX_VISIBILITY))
+        .max(2.0);
         let position = living.entity.pos.load();
-        let distance = |player: &Arc<Player>| {
-            position.squared_distance_to_vec(&player.get_entity().pos.load())
-        };
-        let nearest = tick
-            .world
-            .players
-            .load()
-            .iter()
-            .filter(|player| {
+        let mut best: Option<(f64, Arc<Player>)> = None;
+        tick.world
+            .for_each_player_in_radius(position, search_radius, |player, dist_sq| {
+                if best
+                    .as_ref()
+                    .is_some_and(|(best_dist_sq, _)| dist_sq >= *best_dist_sq)
+                {
+                    return;
+                }
+                if player.is_spectator() {
+                    return;
+                }
                 let inventory = player.inventory();
-                !player.is_spectator()
-                    && targeting.test(tick.world, Some(mob), player.as_ref())
-                    && ((self.temptations)(mob, &inventory.held_item())
-                        || (self.temptations)(mob, &inventory.off_hand_item()))
+                if ((self.temptations)(mob, &inventory.held_item())
+                    || (self.temptations)(mob, &inventory.off_hand_item()))
                     && !mob.has_passenger(player.as_ref())
-            })
-            .min_by(|a, b| distance(a).total_cmp(&distance(b)))
-            .cloned();
-        tick.state.set_optional(types::TEMPTING_PLAYER, nearest);
+                    && targeting.test(tick.world, Some(mob), player.as_ref())
+                {
+                    best = Some((dist_sq, player.clone()));
+                }
+            });
+        tick.state
+            .set_optional(types::TEMPTING_PLAYER, best.map(|(_, player)| player));
     }
 }

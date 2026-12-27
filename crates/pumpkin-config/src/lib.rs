@@ -16,6 +16,8 @@ use std::path::PathBuf;
 use std::{fs, num::NonZero, path::Path};
 use tracing::{debug, warn};
 
+/// Beetroot performance configuration options (`beetroot.yml`).
+pub mod beetroot;
 /// Fun and experimental configuration options.
 pub mod fun;
 /// Server logging configuration options.

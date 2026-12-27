@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use bytes::{BufMut, Bytes};
 use crossbeam::atomic::AtomicCell;
 use dashmap::DashMap;
+use pumpkin_config::beetroot::LodTierConfig;
 use pumpkin_data::entity::EntityType;
 use pumpkin_data::packet::CURRENT_MC_VERSION;
 use pumpkin_protocol::bedrock::client::level_event::CVibrationSignal;
@@ -53,10 +54,16 @@ use crate::world::chunker::get_view_distance;
 
 /// Vanilla `ServerEntity.sendChanges`: framed maps are synced every 10 tracker ticks.
 const ITEM_FRAME_MAP_UPDATE_INTERVAL: u32 = 10;
-/// Vanilla/Paper player movement broadcast interval (10 Hz, matching `update_interval = 2`).
-const PLAYER_MOVE_FLUSH_INTERVAL_TICKS: i64 = 2;
 /// Distance squared threshold (`4` blocks) that bypasses player move throttling immediately.
 const PLAYER_MOVE_URGENT_DIST_SQ: f64 = 16.0;
+
+#[inline]
+fn lod_tier_due(world_age: i64, entity_id: i32, base_interval: u64, tier_interval: u64) -> bool {
+    let base = base_interval.max(1);
+    let stride = tier_interval.max(base).div_ceil(base);
+    let cycle = (world_age.max(0) as u64) / base;
+    cycle.wrapping_add(entity_id as u64).is_multiple_of(stride)
+}
 
 /// Vanilla `VecDeltaCodec.encode`: Java `Math.round` on the 1/4096
 fn encode_pos(value: f64) -> i64 {
@@ -105,12 +112,42 @@ struct PendingPlayerMove {
     rot_changed: bool,
 }
 
-struct PlayerTickUpdate {
-    tracked: Arc<TrackedEntity>,
+struct EncodedJavaBatch {
     raw_packets: Vec<Bytes>,
     framed_uncompressed: Bytes,
     framed_compressed_zero: Bytes,
     max_raw_len: usize,
+}
+
+impl EncodedJavaBatch {
+    fn from_raw(raw_packets: Vec<Bytes>) -> Self {
+        let total_len: usize = raw_packets.iter().map(Bytes::len).sum();
+        let mut framed_uncompressed = Vec::with_capacity(total_len + raw_packets.len() * 2);
+        let mut framed_compressed_zero = Vec::with_capacity(total_len + raw_packets.len() * 3);
+        let mut max_raw_len = 0usize;
+        for raw in &raw_packets {
+            max_raw_len = max_raw_len.max(raw.len());
+            JavaClient::append_uncompressed_wire_frame(raw, false, &mut framed_uncompressed);
+            JavaClient::append_uncompressed_wire_frame(raw, true, &mut framed_compressed_zero);
+        }
+        Self {
+            raw_packets,
+            framed_uncompressed: Bytes::from(framed_uncompressed),
+            framed_compressed_zero: Bytes::from(framed_compressed_zero),
+            max_raw_len,
+        }
+    }
+}
+
+struct PlayerTickUpdate {
+    tracked: Arc<TrackedEntity>,
+    pos: Vector3<f64>,
+    has_urgent: bool,
+    half_tier_due: bool,
+    quarter_tier_due: bool,
+    full: EncodedJavaBatch,
+    /// Drift-free absolute position + head rotation sync batch for half/quarter LOD viewers.
+    sync: Option<EncodedJavaBatch>,
 }
 
 fn push_encoded_java_packet<P: ClientPacket>(out: &mut Vec<Bytes>, packet: &P) {
@@ -561,6 +598,7 @@ impl TrackedEntity {
         self: &Arc<Self>,
         world: &World,
         extra_vel: Option<(Bytes, Vector3<f64>)>,
+        player_lod: &LodTierConfig,
     ) -> Option<PlayerTickUpdate> {
         let player = self.entity.get_player()?;
         if !self.has_viewers() {
@@ -573,13 +611,17 @@ impl TrackedEntity {
         }
         let has_bedrock = self.has_bedrock_watchers();
         let mut raw_packets = Vec::with_capacity(4);
+        let mut meta_bytes: Option<Bytes> = None;
+        let mut vel_bytes_saved: Option<Bytes> = None;
 
         let entity = self.entity.get_entity();
         let meta_dirty = entity.synched_data.is_dirty();
         let world_age = world.get_world_age();
+        let base_interval = player_lod.full_interval_ticks.clamp(1, i64::MAX as u64);
+        let flush_interval = base_interval as i64;
         let last_flush = self.last_player_move_flush_tick.load(Relaxed);
-        let move_interval_due = last_flush == i64::MIN
-            || world_age.saturating_sub(last_flush) >= PLAYER_MOVE_FLUSH_INTERVAL_TICKS;
+        let move_interval_due =
+            last_flush == i64::MIN || world_age.saturating_sub(last_flush) >= flush_interval;
         let urgent_move = move_interval_due || extra_vel.is_some() || meta_dirty;
         let pending_move = {
             let mut slot = self
@@ -604,6 +646,7 @@ impl TrackedEntity {
                         if let ClientPlatform::Java(client) = player.client.as_ref() {
                             client.try_enqueue_packet_data(encoded.clone());
                         }
+                        meta_bytes = Some(encoded.clone());
                         raw_packets.push(encoded);
                     }
                     Err(pumpkin_protocol::ser::WritingError::UnsupportedVersion(_)) => {}
@@ -620,6 +663,7 @@ impl TrackedEntity {
         }
 
         if let Some((vel_bytes, velocity)) = extra_vel {
+            vel_bytes_saved = Some(vel_bytes.clone());
             raw_packets.push(vel_bytes);
             if has_bedrock {
                 self.send_to_tracking_players_bedrock(
@@ -632,6 +676,11 @@ impl TrackedEntity {
                 );
             }
         }
+
+        let mut sent_absolute = false;
+        let mut emitted_move = false;
+        let mut current_pos = entity.pos.load();
+        let mut sync_rot: Option<(f32, f32, f32, u8, bool)> = None;
 
         if let Some(mut pending) = pending_move {
             let entity = self.entity.get_entity();
@@ -661,6 +710,10 @@ impl TrackedEntity {
                 }
             } else {
                 self.last_player_move_flush_tick.store(world_age, Relaxed);
+                emitted_move = true;
+                if pos_changed {
+                    current_pos = pending.pos;
+                }
                 let delta_blocks = pending.pos - pending.last_pos;
                 let relative = match (
                     i16::try_from(q_dx),
@@ -674,6 +727,7 @@ impl TrackedEntity {
                 };
                 let id = VarInt(self.entity_id);
                 let on_ground = pending.on_ground;
+                sync_rot = Some((yaw_f, pitch_f, head_f, head, on_ground));
 
                 if pos_changed {
                     if let Some(delta) = relative {
@@ -736,7 +790,7 @@ impl TrackedEntity {
                     }
                 }
 
-                let sent_absolute = pos_changed && relative.is_none();
+                sent_absolute = pos_changed && relative.is_none();
                 if head_changed && !sent_absolute {
                     push_encoded_java_packet(&mut raw_packets, &CHeadRot::new(id, head));
                     if !pos_changed && !body_rot_changed && has_bedrock {
@@ -768,26 +822,90 @@ impl TrackedEntity {
         if raw_packets.is_empty() {
             return None;
         }
-        let total_len: usize = raw_packets.iter().map(Bytes::len).sum();
-        let mut framed_uncompressed = Vec::with_capacity(total_len + raw_packets.len() * 2);
-        let mut framed_compressed_zero = Vec::with_capacity(total_len + raw_packets.len() * 3);
-        let mut max_raw_len = 0usize;
-        for raw in &raw_packets {
-            max_raw_len = max_raw_len.max(raw.len());
-            JavaClient::append_uncompressed_wire_frame(raw, false, &mut framed_uncompressed);
-            JavaClient::append_uncompressed_wire_frame(raw, true, &mut framed_compressed_zero);
-        }
+        let has_urgent = meta_bytes.is_some() || vel_bytes_saved.is_some() || sent_absolute;
+        let half_tier_due = has_urgent
+            || lod_tier_due(
+                world_age,
+                self.entity_id,
+                base_interval,
+                player_lod.half_interval_ticks,
+            );
+        let quarter_tier_due = has_urgent
+            || lod_tier_due(
+                world_age,
+                self.entity_id,
+                base_interval,
+                player_lod.quarter_interval_ticks,
+            );
+        let full = EncodedJavaBatch::from_raw(raw_packets);
+        let sync = if player_lod.enabled
+            && (half_tier_due || quarter_tier_due)
+            && emitted_move
+            && !sent_absolute
+            && let Some((yaw_f, pitch_f, head_f, head, on_ground)) = sync_rot
+        {
+            let mut sync_raw = Vec::with_capacity(4);
+            if let Some(meta) = meta_bytes {
+                sync_raw.push(meta);
+            }
+            if let Some(vel) = vel_bytes_saved {
+                sync_raw.push(vel);
+            }
+            let id = VarInt(self.entity_id);
+            push_encoded_java_packet(
+                &mut sync_raw,
+                &CEntityPositionSync::new(
+                    id,
+                    current_pos,
+                    Vector3::new(0.0, 0.0, 0.0),
+                    yaw_f,
+                    pitch_f,
+                    head_f,
+                    on_ground,
+                ),
+            );
+            push_encoded_java_packet(&mut sync_raw, &CHeadRot::new(id, head));
+            if sync_raw.is_empty() {
+                None
+            } else {
+                Some(EncodedJavaBatch::from_raw(sync_raw))
+            }
+        } else {
+            None
+        };
         Some(PlayerTickUpdate {
             tracked: Arc::clone(self),
-            raw_packets,
-            framed_uncompressed: Bytes::from(framed_uncompressed),
-            framed_compressed_zero: Bytes::from(framed_compressed_zero),
-            max_raw_len,
+            pos: current_pos,
+            has_urgent,
+            half_tier_due,
+            quarter_tier_due,
+            full,
+            sync,
         })
     }
 
     /// Vanilla `ServerEntity.sendChanges`. Non-player entities only.
     pub fn send_changes(&self, world: &World) {
+        let cfg = pumpkin_config::beetroot::get();
+        self.send_changes_with_lod(world, &cfg.entity_lod.mobs);
+    }
+
+    fn min_viewer_dist_sq(&self, entity_pos: Vector3<f64>) -> f64 {
+        let viewers = self.seen_by.read().unwrap_or_else(PoisonError::into_inner);
+        let mut min_dist_sq = f64::INFINITY;
+        for viewer in viewers.map.values() {
+            let vp = viewer.player.get_entity().pos.load();
+            let dx = vp.x - entity_pos.x;
+            let dz = vp.z - entity_pos.z;
+            let dist_sq = dx.mul_add(dx, dz * dz);
+            if dist_sq < min_dist_sq {
+                min_dist_sq = dist_sq;
+            }
+        }
+        min_dist_sq
+    }
+
+    fn send_changes_with_lod(&self, world: &World, mob_lod: &LodTierConfig) {
         let entity = self.entity.get_entity();
         self.send_bedrock_move(entity, world);
         let tick = self.tick_count.fetch_add(1, Relaxed);
@@ -797,11 +915,29 @@ impl TrackedEntity {
             frame.send_map_data(world);
         }
         let needs_sync = entity.velocity_dirty.swap(false, Ordering::SeqCst);
-        // Head yaw stays live every tick, only position/rotation sync is throttled.
-        if tick.is_multiple_of(self.update_interval.max(1))
-            || needs_sync
-            || entity.synched_data.is_dirty()
+        let meta_dirty = entity.synched_data.is_dirty();
+        let sync_velocity = entity.sync_velocity.load(Relaxed);
+        let base_interval = u64::from(self.update_interval.max(1));
+        let effective_interval = if mob_lod.enabled
+            && self.has_viewers()
+            && !needs_sync
+            && !sync_velocity
+            && !meta_dirty
         {
+            let entity_pos = entity.pos.load();
+            let min_dist_sq = self.min_viewer_dist_sq(entity_pos);
+            if min_dist_sq <= mob_lod.full_dist_sq() {
+                mob_lod.full_interval_ticks.max(base_interval)
+            } else if min_dist_sq <= mob_lod.half_dist_sq() {
+                mob_lod.half_interval_ticks.max(base_interval)
+            } else {
+                mob_lod.quarter_interval_ticks.max(base_interval)
+            }
+        } else {
+            base_interval
+        };
+        // Head yaw stays live every tick, only position/rotation sync is throttled.
+        if u64::from(tick).is_multiple_of(effective_interval) || needs_sync || meta_dirty {
             let yaw = pack_degrees(entity.yaw.load());
             let pitch = pack_degrees(entity.pitch.load());
             let rot_changed = yaw != entity.last_sent_yaw.load(Relaxed)
@@ -853,7 +989,7 @@ impl TrackedEntity {
         // `send_bedrock_move` (`MoveActorDelta` HAS_HEAD_YAW), not from this packet.
         let head_yaw = pack_degrees(entity.head_yaw.load());
         if head_yaw != entity.last_sent_head_yaw.load(Relaxed) {
-            self.send_to_tracking_players(&CHeadRot::new(VarInt(self.entity_id), head_yaw), world);
+            self.send_movement_to_tracking_players(&CHeadRot::new(VarInt(self.entity_id), head_yaw));
             entity.last_sent_head_yaw.store(head_yaw, Relaxed);
         }
     }
@@ -917,7 +1053,7 @@ impl TrackedEntity {
         steps: &Mutex<Vec<MinecartStep>>,
         tick: u32,
         rot_changed: bool,
-        world: &World,
+        _world: &World,
     ) {
         entity.send_dirty_entity_data();
         let pos = entity.pos.load();
@@ -938,10 +1074,10 @@ impl TrackedEntity {
                     pitch: entity.pitch.load(),
                     weight: 1.0,
                 };
-                self.send_to_tracking_players(&CMoveMinecartAlongTrack::new(id, &[step]), world);
+                self.send_movement_to_tracking_players(&CMoveMinecartAlongTrack::new(id, &[step]));
             }
         } else {
-            self.send_to_tracking_players(&CMoveMinecartAlongTrack::new(id, &steps), world);
+            self.send_movement_to_tracking_players(&CMoveMinecartAlongTrack::new(id, &steps));
         }
         entity.last_sent_pos.store(pos);
     }
@@ -958,10 +1094,10 @@ impl TrackedEntity {
             };
             if let Some(power) = projectile_power {
                 self.send_projectile_motion(&motion, power);
-                self.send_to_tracking_players_bedrock(&bedrock_motion, world);
             } else {
-                self.send_to_tracking_players_editioned(&motion, &bedrock_motion, world);
+                self.send_movement_to_tracking_players(&motion);
             }
+            self.send_to_tracking_players_bedrock(&bedrock_motion, world);
         }
     }
 
@@ -1007,37 +1143,34 @@ impl TrackedEntity {
     }
 
     /// Java only -> Bedrock uses [`Self::send_bedrock_move`].
-    fn send_move(&self, entity: &Entity, sync: MoveSync, yaw: u8, pitch: u8, world: &World) {
+    fn send_move(&self, entity: &Entity, sync: MoveSync, yaw: u8, pitch: u8, _world: &World) {
         let on_ground = entity.on_ground.load(Relaxed);
         let id = VarInt(self.entity_id);
         match sync {
             MoveSync::Pos(delta) => {
-                self.send_to_tracking_players(&CUpdateEntityPos::new(id, delta, on_ground), world);
+                self.send_movement_to_tracking_players(&CUpdateEntityPos::new(id, delta, on_ground));
             }
             MoveSync::Rot => {
-                self.send_to_tracking_players(
-                    &CUpdateEntityRot::new(id, yaw, pitch, on_ground),
-                    world,
-                );
+                self.send_movement_to_tracking_players(&CUpdateEntityRot::new(
+                    id, yaw, pitch, on_ground,
+                ));
             }
-            MoveSync::PosRot(delta) => self.send_to_tracking_players(
-                &CUpdateEntityPosRot::new(id, delta, yaw, pitch, on_ground),
-                world,
-            ),
+            MoveSync::PosRot(delta) => {
+                self.send_movement_to_tracking_players(&CUpdateEntityPosRot::new(
+                    id, delta, yaw, pitch, on_ground,
+                ));
+            }
             MoveSync::Absolute => {
                 let head_yaw = entity.head_yaw.load();
-                self.send_to_tracking_players(
-                    &CEntityPositionSync::new(
-                        id,
-                        self.entity.tracking_position(),
-                        entity.velocity.load(),
-                        entity.yaw.load(),
-                        entity.pitch.load(),
-                        head_yaw,
-                        on_ground,
-                    ),
-                    world,
-                );
+                self.send_movement_to_tracking_players(&CEntityPositionSync::new(
+                    id,
+                    self.entity.tracking_position(),
+                    entity.velocity.load(),
+                    entity.yaw.load(),
+                    entity.pitch.load(),
+                    head_yaw,
+                    on_ground,
+                ));
                 entity
                     .last_sent_head_yaw
                     .store(pack_degrees(head_yaw), Relaxed);
@@ -1131,11 +1264,24 @@ impl TrackedEntity {
         let mut effective_range = self.tracking_range;
         let mut passengers = Vec::new();
         Self::collect_indirect_passengers(&self.entity, &mut passengers);
+        let mut is_player = self.entity.get_player().is_some();
         for passenger in passengers {
+            if passenger.get_player().is_some() {
+                is_player = true;
+            }
             let passenger_range = passenger.get_entity().entity_type.client_tracking_range;
             if passenger_range > effective_range {
                 effective_range = passenger_range;
             }
+        }
+        let cfg = pumpkin_config::beetroot::get();
+        let lod = if is_player {
+            &cfg.entity_lod.players
+        } else {
+            &cfg.entity_lod.mobs
+        };
+        if lod.enabled && lod.hide_chunks > 0 {
+            effective_range = effective_range.min(lod.hide_chunks);
         }
         effective_range
     }
@@ -2214,6 +2360,44 @@ impl TrackedEntity {
         World::broadcast_java_players(packet, seen_by.map.values().map(|viewer| &viewer.player));
     }
 
+    fn send_movement_to_tracking_players<P: ClientPacket + Sync>(&self, packet: &P) {
+        if !self.has_viewers() {
+            return;
+        }
+        let seen_by = self
+            .seen_by
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if seen_by.is_empty() {
+            return;
+        }
+        let mut encoded = None;
+        for viewer in seen_by.map.values() {
+            let Some(java) = viewer.player.client.java() else {
+                continue;
+            };
+            if java.is_movement_queue_congested() {
+                continue;
+            }
+            let data = match &encoded {
+                Some(data) => data,
+                None => match JavaClient::encode_packet(packet) {
+                    Ok(data) => encoded.insert(data),
+                    Err(pumpkin_protocol::ser::WritingError::UnsupportedVersion(_)) => return,
+                    Err(err) => {
+                        tracing::error!(
+                            "Failed to serialize packet {}: {}",
+                            std::any::type_name::<P>(),
+                            err
+                        );
+                        return;
+                    }
+                },
+            };
+            let _ = java.try_enqueue_movement_packet_data(data.clone());
+        }
+    }
+
     pub fn send_to_tracking_players_bedrock<P: BClientPacket + Sync>(
         &self,
         packet: &P,
@@ -2718,9 +2902,32 @@ impl EntityTracker {
         }
     }
 
+    #[inline]
+    fn select_player_tick_batch(
+        upd: &PlayerTickUpdate,
+        viewer_pos: Vector3<f64>,
+        player_lod_enabled: bool,
+        full_dist_sq: f64,
+        half_dist_sq: f64,
+    ) -> Option<&EncodedJavaBatch> {
+        if !player_lod_enabled {
+            return Some(&upd.full);
+        }
+        let dx = viewer_pos.x - upd.pos.x;
+        let dz = viewer_pos.z - upd.pos.z;
+        let dist_sq = dx.mul_add(dx, dz * dz);
+        if dist_sq <= full_dist_sq {
+            Some(&upd.full)
+        } else if dist_sq <= half_dist_sq {
+            (upd.has_urgent || upd.half_tier_due).then(|| upd.sync.as_ref().unwrap_or(&upd.full))
+        } else {
+            (upd.has_urgent || upd.quarter_tier_due).then(|| upd.sync.as_ref().unwrap_or(&upd.full))
+        }
+    }
+
     fn write_player_tick_update(
         java: &JavaClient,
-        upd: &PlayerTickUpdate,
+        batch: &EncodedJavaBatch,
         threshold: Option<usize>,
         can_batch: bool,
         batch_len: usize,
@@ -2732,26 +2939,26 @@ impl EntityTracker {
                     if buf.is_empty() {
                         buf.reserve(1024.min(batch_len * 32));
                     }
-                    buf.extend_from_slice(&upd.framed_uncompressed);
+                    buf.extend_from_slice(&batch.framed_uncompressed);
                 }
-                Some(t) if upd.max_raw_len < t => {
+                Some(t) if batch.max_raw_len < t => {
                     if buf.is_empty() {
                         buf.reserve(1024.min(batch_len * 32));
                     }
-                    buf.extend_from_slice(&upd.framed_compressed_zero);
+                    buf.extend_from_slice(&batch.framed_compressed_zero);
                 }
                 Some(_) => {
                     if !buf.is_empty() {
                         let _ = java.try_enqueue_pre_framed_batch(Bytes::from(std::mem::take(buf)));
                     }
-                    for raw in &upd.raw_packets {
-                        java.try_enqueue_packet_data(raw.clone());
+                    for raw in &batch.raw_packets {
+                        let _ = java.try_enqueue_movement_packet_data(raw.clone());
                     }
                 }
             }
         } else {
-            for raw in &upd.raw_packets {
-                java.try_enqueue_packet_data(raw.clone());
+            for raw in &batch.raw_packets {
+                let _ = java.try_enqueue_movement_packet_data(raw.clone());
             }
         }
     }
@@ -2766,6 +2973,12 @@ impl EntityTracker {
         world: &World,
         pending_velocities: &FxHashMap<i32, (Bytes, Vector3<f64>)>,
     ) {
+        let beetroot_cfg = pumpkin_config::beetroot::get();
+        let player_lod = &beetroot_cfg.entity_lod.players;
+        let mob_lod = &beetroot_cfg.entity_lod.mobs;
+        let player_lod_enabled = player_lod.enabled;
+        let full_dist_sq = player_lod.full_dist_sq();
+        let half_dist_sq = player_lod.half_dist_sq();
         let players = world.players.load();
         let tracked_entities = self.tracking_snapshot(|_| true);
 
@@ -2779,7 +2992,7 @@ impl EntityTracker {
                     let entity_id = player.get_entity().entity_id;
                     let tracked = self.entity_map.get(&entity_id)?.value().clone();
                     let extra_vel = pending_velocities.get(&entity_id).cloned();
-                    tracked.take_player_java_updates(world, extra_vel)
+                    tracked.take_player_java_updates(world, extra_vel, player_lod)
                 })
                 .collect();
 
@@ -2809,6 +3022,14 @@ impl EntityTracker {
                         let Some(java) = viewer.client.java() else {
                             return;
                         };
+                        if java.is_movement_queue_congested() {
+                            return;
+                        }
+                        let viewer_pos = if player_lod_enabled {
+                            viewer.get_entity().pos.load()
+                        } else {
+                            Vector3::default()
+                        };
                         let viewer_slot = viewer.tracker_slot.load(Relaxed);
                         let threshold = java.compression_threshold();
                         let can_batch = !java.has_packet_sent_handlers();
@@ -2817,9 +3038,18 @@ impl EntityTracker {
                             if !bitset_has(bits, viewer_slot) {
                                 continue;
                             }
+                            let Some(batch) = Self::select_player_tick_batch(
+                                upd,
+                                viewer_pos,
+                                player_lod_enabled,
+                                full_dist_sq,
+                                half_dist_sq,
+                            ) else {
+                                continue;
+                            };
                             Self::write_player_tick_update(
                                 java,
-                                upd,
+                                batch,
                                 threshold,
                                 can_batch,
                                 bit_updates.len(),
@@ -2847,6 +3077,14 @@ impl EntityTracker {
                         let Some(java) = viewer.client.java() else {
                             return;
                         };
+                        if java.is_movement_queue_congested() {
+                            return;
+                        }
+                        let viewer_pos = if player_lod_enabled {
+                            viewer.get_entity().pos.load()
+                        } else {
+                            Vector3::default()
+                        };
                         let viewer_id = viewer.gameprofile.id;
                         let viewer_slot = viewer.tracker_slot.load(Relaxed);
                         let threshold = java.compression_threshold();
@@ -2861,9 +3099,18 @@ impl EntityTracker {
                             if !seen {
                                 continue;
                             }
+                            let Some(batch) = Self::select_player_tick_batch(
+                                upd,
+                                viewer_pos,
+                                player_lod_enabled,
+                                full_dist_sq,
+                                half_dist_sq,
+                            ) else {
+                                continue;
+                            };
                             Self::write_player_tick_update(
                                 java,
-                                upd,
+                                batch,
                                 threshold,
                                 can_batch,
                                 locked_updates.len(),
@@ -3028,7 +3275,7 @@ impl EntityTracker {
 
         tracked_entities.par_iter().for_each(|tracked| {
             if tracked.entity.get_player().is_none() {
-                tracked.send_changes(world);
+                tracked.send_changes_with_lod(world, mob_lod);
             } else if tracked.entity.get_entity().synched_data.is_dirty() {
                 tracked.entity.get_entity().send_dirty_entity_data();
             }
@@ -3067,6 +3314,28 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn lod_tier_due_staggers_across_players_without_parity_deadlock() {
+        // With base_interval=2 and half=4 (stride=2), both even and odd entity IDs fire every 4 ticks.
+        for entity_id in [0, 1, 2, 3, -1] {
+            let half_hits: Vec<i64> = (0..8)
+                .map(|step| step * 2)
+                .filter(|&age| lod_tier_due(age, entity_id, 2, 4))
+                .collect();
+            assert_eq!(half_hits.len(), 4, "entity_id={entity_id}");
+
+            let quarter_hits: Vec<i64> = (0..8)
+                .map(|step| step * 2)
+                .filter(|&age| lod_tier_due(age, entity_id, 2, 8))
+                .collect();
+            assert_eq!(quarter_hits.len(), 2, "entity_id={entity_id}");
+        }
+        // Degenerate zero or smaller tier intervals clamp to base_interval without panicking.
+        assert!(lod_tier_due(0, 1, 2, 0));
+        assert!(lod_tier_due(2, 1, 2, 1));
+        assert!(lod_tier_due(-5, 0, 2, 4));
     }
 
     #[test]

@@ -30,6 +30,7 @@ pub async fn run(options: DedicatedServerOptions) {
     let exec_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
 
     let config = PumpkinConfig::load(&exec_dir);
+    let beetroot_load = pumpkin_config::beetroot::init_from_dir(&exec_dir);
 
     if options.init_settings {
         exit(0);
@@ -38,6 +39,14 @@ pub async fn run(options: DedicatedServerOptions) {
     let vanilla_data = VanillaData::load();
 
     pumpkin_core::init_logger(&config.advanced);
+
+    match beetroot_load {
+        Ok(_) => info!(
+            "Loaded beetroot.yml from {}",
+            pumpkin_config::beetroot::config_path().display()
+        ),
+        Err(err) => warn!("Failed to load beetroot.yml ({err}); using defaults"),
+    }
 
     if let Some(target_arg) = options.convert_world {
         let anvil_default = match &config.advanced.world.chunk {

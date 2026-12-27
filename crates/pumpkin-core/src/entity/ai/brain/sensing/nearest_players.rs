@@ -5,7 +5,6 @@ use pumpkin_data::attributes::Attributes;
 use super::super::BrainTick;
 use super::super::memory::{MemoryModuleId, types};
 use super::{Sensor, is_entity_attackable, is_entity_targetable};
-use crate::entity::EntityBase;
 use crate::entity::player::Player;
 
 const REQUIRES: [MemoryModuleId; 4] = [
@@ -26,20 +25,19 @@ impl Sensor for PlayerSensor {
         let living = &tick.mob.get_mob_entity().living_entity;
         let position = living.entity.pos.load();
         let follow_range = living.get_attribute_value(&Attributes::FOLLOW_RANGE);
-        let distance = |player: &Arc<Player>| {
-            position.squared_distance_to_vec(&player.get_entity().pos.load())
-        };
-        let mut players: Vec<Arc<Player>> = tick
-            .world
-            .players
-            .load()
-            .iter()
-            .filter(|player| {
-                !player.is_spectator() && distance(player) < follow_range * follow_range
-            })
-            .cloned()
+        let follow_range_sq = follow_range * follow_range;
+        let mut players_with_dist: Vec<(f64, Arc<Player>)> = Vec::new();
+        tick.world
+            .for_each_player_in_radius(position, follow_range, |player, dist_sq| {
+                if !player.is_spectator() && dist_sq < follow_range_sq {
+                    players_with_dist.push((dist_sq, player.clone()));
+                }
+            });
+        players_with_dist.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let players: Vec<Arc<Player>> = players_with_dist
+            .into_iter()
+            .map(|(_, player)| player)
             .collect();
-        players.sort_by(|a, b| distance(a).total_cmp(&distance(b)));
         tick.state.set(types::NEAREST_PLAYERS, players.clone());
 
         let ctx = tick.visibility();

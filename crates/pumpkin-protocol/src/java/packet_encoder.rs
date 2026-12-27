@@ -174,6 +174,13 @@ impl<W: AsyncWrite + Unpin> TCPNetworkEncoder<W> {
             .is_some_and(|(threshold, _)| packet_data.len() >= threshold)
     }
 
+    fn shrink_compression_scratch(&mut self) {
+        if self.compression_scratch.capacity() > 128 * 1024 {
+            self.compression_scratch.clear();
+            self.compression_scratch.shrink_to(64 * 1024);
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     pub fn frame_packet(
         &mut self,
@@ -213,6 +220,7 @@ impl<W: AsyncWrite + Unpin> TCPNetworkEncoder<W> {
                 let complete_serialization_length =
                     full_packet_len_var_int.written_size() + full_packet_len_var_int.0 as usize;
                 if complete_serialization_length > MAX_PACKET_SIZE as usize {
+                    self.shrink_compression_scratch();
                     return Err(PacketEncodeError::TooLong(complete_serialization_length));
                 }
 
@@ -271,6 +279,8 @@ impl<W: AsyncWrite + Unpin> TCPNetworkEncoder<W> {
         out.reserve(header_len + payload_to_write.len());
         out.extend_from_slice(header_bytes);
         out.extend_from_slice(payload_to_write);
+
+        self.shrink_compression_scratch();
 
         Ok(())
     }

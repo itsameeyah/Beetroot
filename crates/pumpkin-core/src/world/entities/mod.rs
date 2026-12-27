@@ -4,3 +4,4 @@ pub mod entity_islands;
 pub mod entity_tracker;
 mod items;
 mod query;
+pub mod spatial_players;

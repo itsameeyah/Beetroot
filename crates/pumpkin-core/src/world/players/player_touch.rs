@@ -40,28 +40,44 @@ pub(in crate::world) fn touch_entities(world: &World, player: &Arc<Player>) {
         return;
     }
     let area = pickup_area(player);
-    let mut orbs = Vec::new();
-    // Removed entities may still be indexed; vanilla's section lookup no longer has them
-    for entity in world.get_entities_at_box(&area) {
-        if !entity.receives_player_touch() || entity.get_entity().is_removed() {
-            continue;
-        }
-        if entity.get_entity().entity_type == &EntityType::EXPERIENCE_ORB {
-            orbs.push(entity);
-        } else {
-            if !pickup_area(player).intersects(&entity.get_entity().bounding_box.load()) {
-                continue;
-            }
-            entity.on_player_collision(player);
-            if player.world().uuid != world.uuid {
+    let mut touchables: Vec<Arc<dyn EntityBase>> = Vec::new();
+    let mut chosen_orb: Option<Arc<dyn EntityBase>> = None;
+    let mut orb_count = 0usize;
+    let mut orb_rng = rand::rng();
+    // Removed entities may still be indexed; vanilla's section lookup no longer has them.
+    // Visit via the zero-alloc entity index API and only clone Arcs for matching touchables.
+    let entities = world.entities.load();
+    world
+        .entity_index
+        .visit_entities_in_box(&entities, &area, |entity| {
+            let base = entity.get_entity();
+            crate::world::entity_islands::check_reached(base.entity_id);
+            if !entity.receives_player_touch() || base.is_removed() {
                 return;
             }
+            if base.entity_type == &EntityType::EXPERIENCE_ORB {
+                orb_count += 1;
+                if orb_rng.random_range(0..orb_count) == 0 {
+                    chosen_orb = Some(Arc::clone(entity));
+                }
+            } else {
+                touchables.push(Arc::clone(entity));
+            }
+        });
+    drop(entities);
+
+    for entity in touchables {
+        if !pickup_area(player).intersects(&entity.get_entity().bounding_box.load()) {
+            continue;
+        }
+        entity.on_player_collision(player);
+        if player.world().uuid != world.uuid {
+            return;
         }
     }
-    if !orbs.is_empty() {
-        let orb = &orbs[rand::rng().random_range(0..orbs.len())];
-        if pickup_area(player).intersects(&orb.get_entity().bounding_box.load()) {
-            orb.on_player_collision(player);
-        }
+    if let Some(orb) = chosen_orb
+        && pickup_area(player).intersects(&orb.get_entity().bounding_box.load())
+    {
+        orb.on_player_collision(player);
     }
 }

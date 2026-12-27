@@ -15,7 +15,7 @@ use arc_swap::ArcSwapOption;
 use bytes::Bytes;
 use pumpkin_data::packet::CURRENT_MC_VERSION;
 use pumpkin_protocol::{
-    MAX_PACKET_SIZE, PacketEncodeError,
+    PacketEncodeError,
     java::{
         client::play::CChunkBatchEnd,
         packet_encoder::{TCPNetworkEncoder, serialize_packet},
@@ -37,7 +37,7 @@ pub const DISCONNECT_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Fallback for bytes written while suspended when the hold ends without a `Flush`
 const TICK_FLUSH_INTERVAL: Duration = Duration::from_millis(50);
-const MAX_FRAME_BATCH_DATA_SIZE: usize = MAX_PACKET_SIZE as usize;
+const MAX_FRAME_BATCH_DATA_SIZE: usize = 128 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FlushRequest {

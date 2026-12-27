@@ -165,7 +165,15 @@ impl Player {
         let mut pending = None;
         if entity.velocity_dirty.swap(false, Ordering::SeqCst) {
             let velocity = entity.velocity.load();
-            if should_broadcast_player_velocity(velocity, entity.last_sent_velocity.load()) {
+            let should_send = if pumpkin_config::beetroot::get()
+                .networking
+                .suppress_micro_push_velocity
+            {
+                should_broadcast_player_velocity(velocity, entity.last_sent_velocity.load())
+            } else {
+                entity.velocity_changed_since_sent()
+            };
+            if should_send {
                 // Vanilla `needsSync`: watchers only, Java clients predict their own pushes
                 entity.last_sent_velocity.store(velocity);
                 let packet = CEntityVelocity::new(entity.entity_id.into(), velocity);

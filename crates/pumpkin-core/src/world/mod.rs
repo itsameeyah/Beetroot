@@ -186,7 +186,7 @@ pub use environment::{EnvironmentAttributes, brightness, sleep_status, time, wea
 pub use pumpkin_data::environment_attribute::{Activity, MoonPhase};
 
 use crate::plugin::api::events::player::player_teleport::TeleportCause;
-use crate::world::natural_spawner::{SpawnState, spawn_for_chunk};
+use crate::world::natural_spawner::{SpawnState, spawn_for_chunk_with_snapshot};
 use crate::world::players::player_touch::{pickup_body, touch_entities};
 use pumpkin_world::chunk::ChunkHeightmapType;
 use uuid::Uuid;
@@ -359,6 +359,8 @@ pub struct World {
     pub(crate) metadata_save: Arc<std::sync::Mutex<()>>,
     /// A map of active players within the world, keyed by their unique UUID.
     pub players: ArcSwap<Vec<Arc<Player>>>,
+    /// Spatial grid of players in this world, refreshed twice per tick.
+    pub(crate) spatial_players: ArcSwap<crate::world::entities::spatial_players::SpatialPlayerGrid>,
     /// Players watching the end credits after leaving this world through the End's exit
     /// portal. Like vanilla `removePlayerImmediately` they are out of the level (not
     /// ticked, tracked or counted here) but still online, so the server finds them.
@@ -597,6 +599,9 @@ impl World {
             level_info,
             metadata_save: Arc::default(),
             players: ArcSwap::new(Arc::new(Vec::new())),
+            spatial_players: ArcSwap::from_pointee(
+                crate::world::entities::spatial_players::SpatialPlayerGrid::default(),
+            ),
             players_in_credits: ArcSwap::new(Arc::new(Vec::new())),
             entities: ArcSwap::new(Arc::new(Vec::new())),
             entity_index: Arc::default(),
@@ -1684,6 +1689,13 @@ impl World {
         block_entities
     }
 
+    pub(crate) fn refresh_spatial_players(&self) {
+        let players = self.players.load_full();
+        self.spatial_players.store(Arc::new(
+            crate::world::entities::spatial_players::SpatialPlayerGrid::build(players),
+        ));
+    }
+
     #[expect(clippy::too_many_lines)]
     pub fn tick(self: &Arc<Self>, server: &Arc<Server>) {
         let start = std::time::Instant::now();
@@ -1701,9 +1713,15 @@ impl World {
             player.process_inbound_packets_with_context(player, server);
         }
         let packet_elapsed = t_packets.elapsed();
+        self.refresh_spatial_players();
         // Vanilla `ServerLevel.tick` is handling the tick from its start through `runBlockEvents`.
         self.handling_tick.store(true, Ordering::Relaxed);
         self.update_active_chunks();
+        let active_chunks = self
+            .active_chunks
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         self.tick_environment();
         {
             let _raids_tick = self
@@ -1736,7 +1754,7 @@ impl World {
         // tick-thread slice here; leftover lighting can lag a few ticks behind the blocks.
         self.level.light_engine.drain_queued(&self.level);
         let t_chunks = std::time::Instant::now();
-        self.tick_chunks();
+        self.tick_chunks_with_active(&active_chunks);
         let chunk_elapsed = t_chunks.elapsed();
         // After player packets and scheduled ticks, before entities, like vanilla: a block
         // placed by a packet is already there when an event queued last tick runs.
@@ -1752,6 +1770,7 @@ impl World {
             player.tick(server);
         });
         let player_tick_elapsed = t_players.elapsed();
+        self.refresh_spatial_players();
         let t_push = std::time::Instant::now();
         // Vanilla `ServerPlayer.pushEntities`: one player after another, not while frozen
         if server.tick_rate_manager.runs_normally() {
@@ -1779,11 +1798,6 @@ impl World {
 
         let entities_to_tick = self.entities.load();
         let entity_count = entities_to_tick.len();
-        let active_chunks = self
-            .active_chunks
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
 
         let t_entities = std::time::Instant::now();
         let tickable = self.tickable_entities(&entities_to_tick, &active_chunks);
@@ -2392,16 +2406,20 @@ impl World {
         }
     }
 
-    #[expect(clippy::too_many_lines)]
     pub fn tick_chunks(self: &Arc<Self>) {
-        const BATCH_SIZE: usize = 32;
-        let random_tick_speed = self.level_info.load().game_rules.random_tick_speed;
-
         let active_chunks = self
             .active_chunks
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
+        self.tick_chunks_with_active(&active_chunks);
+    }
+
+    #[expect(clippy::too_many_lines)]
+    fn tick_chunks_with_active(self: &Arc<Self>, active_chunks: &FxHashSet<Vector2<i32>>) {
+        const BATCH_SIZE: usize = 32;
+        let random_tick_speed = self.level_info.load().game_rules.random_tick_speed;
+
         let mut tick_data = std::mem::take(
             &mut *self
                 .tick_data
@@ -2411,7 +2429,7 @@ impl World {
         // Collected ticks leave their chunk, so it must stay loaded until they ran.
         let unloads = self.level.hold_unloads();
         self.level
-            .get_tick_data(&mut tick_data, &active_chunks, random_tick_speed);
+            .get_tick_data(&mut tick_data, active_chunks, random_tick_speed);
 
         // 1. Block ticks, then fluid ticks, one at a time in collected order (vanilla
         // `ServerLevel.tick`). Redstone depends on this order.
@@ -2442,7 +2460,7 @@ impl World {
 
         // 2. Fluid ticks, collected only now (vanilla `ServerLevel.tick`)
         self.level
-            .collect_fluid_ticks(&mut tick_data, &active_chunks);
+            .collect_fluid_ticks(&mut tick_data, active_chunks);
         for &pos in &tick_data.chunks_waiting_for_entities {
             self.request_entity_chunk(pos);
         }
@@ -2537,7 +2555,7 @@ impl World {
         let mut rand_gen = rng();
 
         let (collect_spawning, border_bounds, player_spawn_cells) = if spawn_list.is_empty() {
-            (false, (0.0, 0.0, 0.0, 0.0), FxHashSet::default())
+            (false, (0.0, 0.0, 0.0, 0.0), FxHashMap::default())
         } else {
             let border = {
                 let b = self
@@ -2552,7 +2570,7 @@ impl World {
                     b.center_z + half,
                 )
             };
-            let mut cells = FxHashSet::default();
+            let mut cells: FxHashMap<Vector2<i32>, Vec<Vector2<i32>>> = FxHashMap::default();
             let mut seen_player_chunks = FxHashSet::default();
             let players = self.players.load();
             for player in players.iter() {
@@ -2563,19 +2581,35 @@ impl World {
                 if !seen_player_chunks.insert(pc) {
                     continue;
                 }
-                // Conservative 10-chunk margin (> 9 in LocalMobCapCalculator) bucketed into
-                // 8-chunk cells (>> 3) guarantees zero false negatives in O(1) per chunk.
-                let min_cx = pc.x.saturating_sub(10) >> 3;
-                let max_cx = pc.x.saturating_add(10) >> 3;
-                let min_cz = pc.y.saturating_sub(10) >> 3;
-                let max_cz = pc.y.saturating_add(10) >> 3;
+                // Bucket each unique player chunk into the coarse 8-chunk cells within
+                // an 8-chunk (128-block) radius so per-chunk lookups stay O(1) with exact
+                // radius filtering below.
+                let min_cx = pc.x.saturating_sub(8) >> 3;
+                let max_cx = pc.x.saturating_add(8) >> 3;
+                let min_cz = pc.y.saturating_sub(8) >> 3;
+                let max_cz = pc.y.saturating_add(8) >> 3;
                 for cx in min_cx..=max_cx {
                     for cz in min_cz..=max_cz {
-                        cells.insert(Vector2::new(cx, cz));
+                        cells.entry(Vector2::new(cx, cz)).or_default().push(pc);
                     }
                 }
             }
             (!cells.is_empty(), border, cells)
+        };
+        let is_near_spawning_player = |chunk_pos: Vector2<i32>| -> bool {
+            let Some(player_chunks) =
+                player_spawn_cells.get(&Vector2::new(chunk_pos.x >> 3, chunk_pos.y >> 3))
+            else {
+                return false;
+            };
+            player_chunks.iter().any(|pc| {
+                // Exact minimum chunk-to-chunk gap² < 8² (64) guarantees zero false
+                // negatives for any player position inside `pc` while excluding corners
+                // beyond 128 blocks.
+                let gap_x = chunk_pos.x.abs_diff(pc.x).saturating_sub(1);
+                let gap_z = chunk_pos.y.abs_diff(pc.y).saturating_sub(1);
+                gap_x <= 7 && gap_z <= 7 && gap_x * gap_x + gap_z * gap_z < 64
+            })
         };
         let (border_min_x, border_max_x, border_min_z, border_max_z) = border_bounds;
         let chunk_in_border = |chunk_pos: Vector2<i32>| -> bool {
@@ -2607,7 +2641,7 @@ impl World {
             Vec::new()
         };
 
-        for &chunk_pos in active_chunks.iter() {
+        for &chunk_pos in active_chunks {
             let Some(chunk) = self.level.loaded_chunks.get(&chunk_pos) else {
                 continue;
             };
@@ -2646,9 +2680,7 @@ impl World {
                 }
             }
 
-            if collect_spawning
-                && chunk_in_border(chunk_pos)
-                && player_spawn_cells.contains(&Vector2::new(chunk_pos.x >> 3, chunk_pos.y >> 3))
+            if collect_spawning && chunk_in_border(chunk_pos) && is_near_spawning_player(chunk_pos)
             {
                 spawning_chunks.push((chunk_pos, Arc::clone(chunk.value())));
             }
@@ -2667,9 +2699,27 @@ impl World {
 
         if collect_spawning {
             if !spawning_chunks.is_empty() {
-                spawning_chunks.shuffle(&mut rand_gen);
-                for (pos, chunk) in &spawning_chunks {
-                    spawn_for_chunk(self, *pos, chunk, &spawn_state, &spawn_list, is_thundering);
+                let max_chunks = pumpkin_config::beetroot::get()
+                    .spawning
+                    .max_spawn_chunks_per_tick;
+                let to_spawn = if max_chunks > 0 && spawning_chunks.len() > max_chunks {
+                    let (shuffled, _) = spawning_chunks.partial_shuffle(&mut rand_gen, max_chunks);
+                    shuffled
+                } else {
+                    spawning_chunks.shuffle(&mut rand_gen);
+                    &spawning_chunks[..]
+                };
+                for (pos, chunk) in to_spawn {
+                    spawn_for_chunk_with_snapshot(
+                        self,
+                        *pos,
+                        chunk,
+                        &spawn_state,
+                        &spawn_list,
+                        is_thundering,
+                        Some(active_chunks),
+                        Some(border_bounds),
+                    );
                 }
                 spawning_chunks.clear();
             }
@@ -2733,22 +2783,52 @@ impl World {
         spawn_list: &Vec<&'static MobCategory>,
         spawn_state: &Arc<SpawnState>,
     ) {
-        if spawn_list.is_empty()
-            || !self
+        if spawn_list.is_empty() {
+            return;
+        }
+        let border_bounds = {
+            let b = self
                 .worldborder
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .contains_chunk(chunk_pos.x, chunk_pos.y)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let half = b.new_diameter / 2.0;
+            (
+                b.center_x - half,
+                b.center_x + half,
+                b.center_z - half,
+                b.center_z + half,
+            )
+        };
+        let (border_min_x, border_max_x, border_min_z, border_max_z) = border_bounds;
+        let min_x = f64::from(chunk_pos.x << 4);
+        let min_z = f64::from(chunk_pos.y << 4);
+        let max_x = f64::from((chunk_pos.x << 4) + 15);
+        let max_z = f64::from((chunk_pos.y << 4) + 15);
+        if min_x < border_min_x
+            || min_x >= border_max_x
+            || min_z < border_min_z
+            || min_z >= border_max_z
+            || max_x < border_min_x
+            || max_x >= border_max_x
+            || max_z < border_min_z
+            || max_z >= border_max_z
         {
             return;
         }
-        spawn_for_chunk(
+        let active_chunks = self
+            .active_chunks
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        spawn_for_chunk_with_snapshot(
             self,
             chunk_pos,
             chunk,
             spawn_state,
             spawn_list,
             self.is_thundering(),
+            Some(&active_chunks),
+            Some(border_bounds),
         );
     }
 
@@ -7693,8 +7773,11 @@ impl NaturalSpawnChunkCache {
 
 /// Vanilla `ServerChunkCache.tickChunks` gates persistent categories on game
 /// time, so daylight changes do not shift the 400-tick schedule.
-fn spawn_persistent(world: &World) -> bool {
-    world.get_world_age() % 400 == 0
+fn spawn_persistent(world_age: i64) -> bool {
+    let interval = pumpkin_config::beetroot::get()
+        .spawning
+        .ticks_per_animal_spawns;
+    interval > 0 && (world_age.max(0) as u64).is_multiple_of(interval)
 }
 
 fn spawn_list_for_tick(
@@ -7703,12 +7786,14 @@ fn spawn_list_for_tick(
     spawn_mobs: bool,
     spawn_enemies: bool,
 ) -> Vec<&'static MobCategory> {
-    let spawn_passives = spawn_persistent(world) && spawn_mobs;
+    let world_age = world.get_world_age();
+    let spawn_passives = spawn_persistent(world_age) && spawn_mobs;
     natural_spawner::get_filtered_spawning_categories(
         spawn_state,
         spawn_mobs,
         spawn_enemies,
         spawn_passives,
+        world_age,
     )
 }
 

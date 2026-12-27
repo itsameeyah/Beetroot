@@ -1,6 +1,7 @@
 //! Particle packets sent from `World` to nearby players.
 
 use crate::entity::EntityBase;
+use crate::net::{ClientPlatform, java::JavaClient};
 use crate::world::World;
 use pumpkin_data::packet::CURRENT_MC_VERSION;
 use pumpkin_data::{BlockStateId, item_stack::ItemStack, particle::Particle};
@@ -105,19 +106,49 @@ impl World {
 
     fn broadcast_particle_in_range(&self, packet: &CParticle<'_>) {
         let radius: f64 = if packet.force_spawn { 512.0 } else { 32.0 };
-        let players = self.players.load();
-        Self::broadcast_java_players(
-            packet,
-            players.iter().filter(|player| {
-                player
-                    .get_entity()
-                    .block_pos
-                    .load()
-                    .to_centered_f64()
-                    .squared_distance_to_vec(&packet.position)
-                    < radius.powi(2)
-            }),
-        );
+        let radius_sq = radius * radius;
+        // Player block centers differ from exact entity positions by at most sqrt(3 * 0.5^2) < 1.0.
+        let search_radius = radius + 1.0;
+        let mut packet_data = None;
+        let mut encode_failed = false;
+        self.for_each_player_in_radius(packet.position, search_radius, |player, _dist_sq| {
+            if encode_failed {
+                return;
+            }
+            if player
+                .get_entity()
+                .block_pos
+                .load()
+                .to_centered_f64()
+                .squared_distance_to_vec(&packet.position)
+                >= radius_sq
+            {
+                return;
+            }
+            let ClientPlatform::Java(java_client) = player.client.as_ref() else {
+                return;
+            };
+            let data = match &packet_data {
+                Some(data) => data,
+                None => match JavaClient::encode_packet(packet) {
+                    Ok(data) => packet_data.insert(data),
+                    Err(pumpkin_protocol::ser::WritingError::UnsupportedVersion(_)) => {
+                        encode_failed = true;
+                        return;
+                    }
+                    Err(err) => {
+                        tracing::error!(
+                            "Failed to serialize packet {}: {}",
+                            std::any::type_name::<CParticle<'_>>(),
+                            err
+                        );
+                        encode_failed = true;
+                        return;
+                    }
+                },
+            };
+            java_client.try_enqueue_packet(data.clone());
+        });
     }
 
     /// Spawns `minecraft:item` particles textured like `stack`.

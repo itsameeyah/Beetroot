@@ -1557,32 +1557,86 @@ impl MobEntity {
         None
     }
 
+    /// Paper-style Entity Activation Range (EAR) check.
+    ///
+    /// Returns `true` when this mob should run full AI, sensing, item pickup, and
+    /// entity pushing on this tick. Inactive mobs still tick age, despawn, and
+    /// gravity/travel so they never float or miss despawn checks.
+    #[must_use]
+    pub fn is_activation_active(&self, mob: &dyn Mob) -> bool {
+        let config = pumpkin_config::beetroot::get();
+        let ear = &config.entity_activation_range;
+        if !ear.enabled {
+            return true;
+        }
+
+        let entity = &self.living_entity.entity;
+
+        // Always keep hurt, burning, mounted, riding, leashed, or boss mobs active.
+        if self.living_entity.hurt_cooldown.load(Relaxed) > 0
+            || entity.fire_ticks.load(Relaxed) > 0
+            || entity.has_passengers()
+            || entity.has_vehicle()
+            || entity.is_leashed()
+            || entity.entity_type == &EntityType::ENDER_DRAGON
+            || entity.entity_type == &EntityType::WITHER
+        {
+            return true;
+        }
+
+        let world = entity.world.load();
+        // Preserve full behavior in empty/test worlds with no non-spectator players.
+        if !world.has_any_non_spectator_player() {
+            return true;
+        }
+
+        let range = activation_range_for_mob(mob, entity.entity_type, ear);
+        if range > 0 && world.has_non_spectator_player_within(entity.pos.load(), f64::from(range)) {
+            return true;
+        }
+
+        if ear.wake_up_inactive_interval_ticks > 0 {
+            let age = entity.age.load(Relaxed).max(0) as u64;
+            let phase = age.wrapping_add(entity.entity_id as u64);
+            if phase.is_multiple_of(ear.wake_up_inactive_interval_ticks) {
+                return true;
+            }
+        }
+
+        false
+    }
+
     pub fn check_despawn(&self, mob: &dyn Mob) {
         let entity = &self.living_entity.entity;
 
         let world = entity.world.load();
         let pos = entity.pos.load();
-        let players = world.players.load();
+        let despawn_distance = f64::from(entity.entity_type.category.despawn_distance);
 
-        let nearest_dist_sq = players
-            .iter()
-            .filter(|p| p.gamemode.load() != pumpkin_util::GameMode::Spectator)
-            .map(|p| {
-                let pp = p.get_entity().pos.load();
-                let dx = pp.x - pos.x;
-                let dy = pp.y - pos.y;
-                let dz = pp.z - pos.z;
-                dx * dx + dy * dy + dz * dz
-            })
-            .fold(f64::MAX, f64::min);
-
-        if nearest_dist_sq == f64::MAX {
+        let Some(nearest_dist_sq) =
+            world.nearest_non_spectator_player_dist_sq(pos, despawn_distance)
+        else {
+            // Preserve vanilla behavior: do not despawn when no non-spectator player is in the world.
+            if !world.has_any_non_spectator_player() {
+                return;
+            }
+            if self.persistence_required.load(Relaxed) || mob.requires_custom_persistence() {
+                return;
+            }
+            if (**entity.custom_name.load()).is_some() {
+                return;
+            }
+            if !mob.remove_when_far_away(f64::MAX) {
+                return;
+            }
+            mob.get_entity().remove();
             return;
-        }
+        };
 
         let no_despawn_distance = f64::from(pumpkin_data::entity::MobCategory::NO_DESPAWN_DISTANCE);
         if nearest_dist_sq < no_despawn_distance * no_despawn_distance {
             self.living_entity.no_action_time.store(0, Relaxed);
+            return;
         }
 
         if self.persistence_required.load(Relaxed) || mob.requires_custom_persistence() {
@@ -1598,7 +1652,6 @@ impl MobEntity {
             return;
         }
 
-        let despawn_distance = f64::from(entity.entity_type.category.despawn_distance);
         if nearest_dist_sq > despawn_distance * despawn_distance {
             mob.get_entity().remove();
             return;
@@ -1611,6 +1664,49 @@ impl MobEntity {
             mob.get_entity().remove();
         }
     }
+}
+
+fn activation_range_for_mob(
+    mob: &dyn Mob,
+    entity_type: &'static EntityType,
+    ear: &pumpkin_config::beetroot::EntityActivationRangeConfig,
+) -> u32 {
+    use pumpkin_data::entity::MobCategory;
+
+    const MONSTER: usize = MobCategory::MONSTER.id;
+    const CREATURE: usize = MobCategory::CREATURE.id;
+    const AMBIENT: usize = MobCategory::AMBIENT.id;
+    const AXOLOTLS: usize = MobCategory::AXOLOTLS.id;
+    const UNDERGROUND_WATER_CREATURE: usize = MobCategory::UNDERGROUND_WATER_CREATURE.id;
+    const WATER_CREATURE: usize = MobCategory::WATER_CREATURE.id;
+    const WATER_AMBIENT: usize = MobCategory::WATER_AMBIENT.id;
+
+    if entity_type == &EntityType::VILLAGER || entity_type == &EntityType::WANDERING_TRADER {
+        return ear.villagers;
+    }
+    if mob.as_raider().is_some() {
+        return ear.raiders;
+    }
+    if entity_type == &EntityType::GHAST
+        || entity_type == &EntityType::HAPPY_GHAST
+        || entity_type == &EntityType::PHANTOM
+        || entity_type == &EntityType::BLAZE
+        || entity_type == &EntityType::BAT
+    {
+        return ear.flying_monsters;
+    }
+
+    let category_name = match entity_type.category.id {
+        MONSTER => "monster",
+        CREATURE => "creature",
+        AMBIENT => "ambient",
+        AXOLOTLS => "axolotls",
+        UNDERGROUND_WATER_CREATURE => "underground_water_creature",
+        WATER_CREATURE => "water_creature",
+        WATER_AMBIENT => "water_ambient",
+        _ => "misc",
+    };
+    ear.range_for_category(category_name)
 }
 
 const RANDOM_DESPAWN_IDLE_TICKS: i32 = 600;

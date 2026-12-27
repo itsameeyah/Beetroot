@@ -1,0 +1,973 @@
+//! Hot-reloadable Beetroot performance configuration (`beetroot.yml`).
+//!
+//! Provides a lightweight, zero-dependency YAML parser/serializer and a global
+//! thread-safe store backed by [`OnceLock`] and [`RwLock`] returning
+//! [`Arc<BeetrootConfig>`].
+
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock, RwLock};
+
+/// File name of the Beetroot configuration file inside the server directory.
+pub const CONFIG_FILE_NAME: &str = "beetroot.yml";
+
+static GLOBAL_CONFIG: OnceLock<RwLock<Arc<BeetrootConfig>>> = OnceLock::new();
+static CONFIG_PATH: OnceLock<RwLock<PathBuf>> = OnceLock::new();
+
+fn global_config_lock() -> &'static RwLock<Arc<BeetrootConfig>> {
+    GLOBAL_CONFIG.get_or_init(|| RwLock::new(Arc::new(BeetrootConfig::default())))
+}
+
+fn config_path_lock() -> &'static RwLock<PathBuf> {
+    CONFIG_PATH.get_or_init(|| RwLock::new(PathBuf::from(CONFIG_FILE_NAME)))
+}
+
+fn store_config(config: Arc<BeetrootConfig>) {
+    let lock = global_config_lock();
+    match lock.write() {
+        Ok(mut guard) => *guard = config,
+        Err(poisoned) => *poisoned.into_inner() = config,
+    }
+}
+
+fn store_path(path: PathBuf) {
+    let lock = config_path_lock();
+    match lock.write() {
+        Ok(mut guard) => *guard = path,
+        Err(poisoned) => *poisoned.into_inner() = path,
+    }
+}
+
+/// Root configuration for Beetroot performance tuning (`beetroot.yml`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BeetrootConfig {
+    /// Networking and outbound buffer settings.
+    pub networking: BeetrootNetworkingConfig,
+    /// Distance-based entity tracking level-of-detail settings.
+    pub entity_lod: BeetrootEntityLodConfig,
+    /// Distance-based entity AI activation range settings.
+    pub entity_activation_range: EntityActivationRangeConfig,
+    /// Natural mob spawning settings and per-category caps.
+    pub spawning: BeetrootSpawningConfig,
+}
+
+/// Networking tuning options for Beetroot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BeetrootNetworkingConfig {
+    /// Soft cap in KiB for pending outbound bytes before non-critical movement
+    /// and metadata batches are skipped for a slow client. `0` disables the cap.
+    pub max_pending_movement_kb: usize,
+    /// Soft cap in KiB for pending outbound bytes before new chunk batches are
+    /// deferred for a slow client. `0` disables the cap.
+    pub max_pending_chunk_kb: usize,
+    /// Whether tiny entity push velocity deltas should be suppressed.
+    pub suppress_micro_push_velocity: bool,
+}
+
+impl Default for BeetrootNetworkingConfig {
+    fn default() -> Self {
+        Self {
+            max_pending_movement_kb: 1024,
+            max_pending_chunk_kb: 2048,
+            suppress_micro_push_velocity: true,
+        }
+    }
+}
+
+/// Distance-based entity AI activation range settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EntityActivationRangeConfig {
+    /// Whether entity activation range throttling is enabled.
+    pub enabled: bool,
+    /// Activation radius in blocks for hostile monsters.
+    pub monsters: u32,
+    /// Activation radius in blocks for passive animals.
+    pub animals: u32,
+    /// Activation radius in blocks for raiders.
+    pub raiders: u32,
+    /// Activation radius in blocks for water entities.
+    pub water: u32,
+    /// Activation radius in blocks for villagers.
+    pub villagers: u32,
+    /// Activation radius in blocks for flying monsters.
+    pub flying_monsters: u32,
+    /// Activation radius in blocks for ambient and miscellaneous entities.
+    pub misc: u32,
+    /// Interval in ticks between periodic wake-ups for inactive entities.
+    pub wake_up_inactive_interval_ticks: u64,
+}
+
+impl Default for EntityActivationRangeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            monsters: 32,
+            animals: 24,
+            raiders: 48,
+            water: 16,
+            villagers: 24,
+            flying_monsters: 32,
+            misc: 16,
+            wake_up_inactive_interval_ticks: 20,
+        }
+    }
+}
+
+impl EntityActivationRangeConfig {
+    /// Returns the activation range in blocks for the given vanilla spawn
+    /// category name.
+    ///
+    /// Maps `"monster"` to [`Self::monsters`], `"creature"` to
+    /// [`Self::animals`], `"water_creature"`, `"water_ambient"`,
+    /// `"underground_water_creature"`, and `"axolotls"` to [`Self::water`], and
+    /// `"ambient"` (or any other category) to [`Self::misc`].
+    #[must_use]
+    pub const fn range_for_category(&self, category_name: &str) -> u32 {
+        match category_name.as_bytes() {
+            b"monster" => self.monsters,
+            b"creature" => self.animals,
+            b"water_creature"
+            | b"water_ambient"
+            | b"underground_water_creature"
+            | b"axolotls" => self.water,
+            _ => self.misc,
+        }
+    }
+}
+
+/// Entity tracking level-of-detail (LOD) settings split by entity class.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BeetrootEntityLodConfig {
+    /// LOD update intervals and chunk radii for players.
+    pub players: LodTierConfig,
+    /// LOD update intervals and chunk radii for mobs.
+    pub mobs: LodTierConfig,
+}
+
+impl Default for BeetrootEntityLodConfig {
+    fn default() -> Self {
+        Self {
+            players: LodTierConfig::default_players(),
+            mobs: LodTierConfig::default_mobs(),
+        }
+    }
+}
+
+/// Distance thresholds (in chunks) and update intervals (in ticks) for one LOD tier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LodTierConfig {
+    /// Whether distance-based LOD throttling is enabled for this tier.
+    pub enabled: bool,
+    /// Update interval in ticks within `full_chunks`.
+    pub full_interval_ticks: u64,
+    /// Update interval in ticks between `full_chunks` and `half_chunks`.
+    pub half_interval_ticks: u64,
+    /// Update interval in ticks between `half_chunks` and `quarter_chunks`.
+    pub quarter_interval_ticks: u64,
+    /// Radius in chunks for the full-rate ring.
+    pub full_chunks: u32,
+    /// Radius in chunks for the half-rate ring.
+    pub half_chunks: u32,
+    /// Radius in chunks for the quarter-rate ring.
+    pub quarter_chunks: u32,
+    /// Radius in chunks beyond which entities are hidden from tracking.
+    pub hide_chunks: u32,
+}
+
+impl LodTierConfig {
+    /// Returns the default LOD tier configuration for players.
+    #[must_use]
+    pub const fn default_players() -> Self {
+        Self {
+            enabled: true,
+            full_interval_ticks: 2,
+            half_interval_ticks: 4,
+            quarter_interval_ticks: 8,
+            full_chunks: 3,
+            half_chunks: 6,
+            quarter_chunks: 9,
+            hide_chunks: 9,
+        }
+    }
+
+    /// Returns the default LOD tier configuration for mobs.
+    #[must_use]
+    pub const fn default_mobs() -> Self {
+        Self {
+            enabled: true,
+            full_interval_ticks: 2,
+            half_interval_ticks: 4,
+            quarter_interval_ticks: 8,
+            full_chunks: 2,
+            half_chunks: 4,
+            quarter_chunks: 6,
+            hide_chunks: 6,
+        }
+    }
+
+    /// Squared block distance corresponding to `full_chunks`.
+    #[must_use]
+    pub const fn full_dist_sq(&self) -> f64 {
+        let d = (self.full_chunks as f64) * 16.0;
+        d * d
+    }
+
+    /// Squared block distance corresponding to `half_chunks`.
+    #[must_use]
+    pub const fn half_dist_sq(&self) -> f64 {
+        let d = (self.half_chunks as f64) * 16.0;
+        d * d
+    }
+
+    /// Squared block distance corresponding to `quarter_chunks`.
+    #[must_use]
+    pub const fn quarter_dist_sq(&self) -> f64 {
+        let d = (self.quarter_chunks as f64) * 16.0;
+        d * d
+    }
+}
+
+/// Natural mob spawning settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BeetrootSpawningConfig {
+    /// Whether mob spawning evaluates caps per player rather than globally.
+    pub per_player_mob_spawns: bool,
+    /// Interval in ticks between hostile monster spawn cycles.
+    pub ticks_per_monster_spawns: u64,
+    /// Interval in ticks between passive animal spawn cycles.
+    pub ticks_per_animal_spawns: u64,
+    /// Maximum number of chunks considered for spawning per tick.
+    pub max_spawn_chunks_per_tick: usize,
+    /// Per-category mob cap overrides.
+    pub mob_caps: MobCapsConfig,
+}
+
+impl Default for BeetrootSpawningConfig {
+    fn default() -> Self {
+        Self {
+            per_player_mob_spawns: true,
+            ticks_per_monster_spawns: 2,
+            ticks_per_animal_spawns: 400,
+            max_spawn_chunks_per_tick: 2048,
+            mob_caps: MobCapsConfig::default(),
+        }
+    }
+}
+
+/// Per-category mob caps used by natural spawning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MobCapsConfig {
+    /// Cap for hostile monsters (`monster`).
+    pub monster: i32,
+    /// Cap for passive creatures (`creature`).
+    pub creature: i32,
+    /// Cap for ambient mobs such as bats (`ambient`).
+    pub ambient: i32,
+    /// Cap for axolotls (`axolotls`).
+    pub axolotls: i32,
+    /// Cap for underground water creatures (`underground_water_creature`).
+    pub underground_water_creature: i32,
+    /// Cap for surface water creatures (`water_creature`).
+    pub water_creature: i32,
+    /// Cap for ambient water mobs such as fish (`water_ambient`).
+    pub water_ambient: i32,
+}
+
+impl Default for MobCapsConfig {
+    fn default() -> Self {
+        Self {
+            monster: 35,
+            creature: 5,
+            ambient: 7,
+            axolotls: 2,
+            underground_water_creature: 2,
+            water_creature: 2,
+            water_ambient: 10,
+        }
+    }
+}
+
+impl MobCapsConfig {
+    /// Returns the configured mob cap for the given vanilla category `name`,
+    /// falling back to `vanilla_default` for unrecognized categories.
+    #[must_use]
+    pub fn cap_for_category_name(&self, name: &str, vanilla_default: i32) -> i32 {
+        match name {
+            "monster" => self.monster,
+            "creature" => self.creature,
+            "ambient" => self.ambient,
+            "axolotls" => self.axolotls,
+            "underground_water_creature" => self.underground_water_creature,
+            "water_creature" => self.water_creature,
+            "water_ambient" => self.water_ambient,
+            _ => vanilla_default,
+        }
+    }
+}
+
+/// Returns the currently loaded [`BeetrootConfig`] snapshot.
+///
+/// If neither [`init_from_dir`] nor [`reload`] has been called yet, returns the
+/// default configuration.
+#[must_use]
+pub fn get() -> Arc<BeetrootConfig> {
+    let lock = global_config_lock();
+    match lock.read() {
+        Ok(guard) => guard.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    }
+}
+
+/// Returns the active path to `beetroot.yml`.
+#[must_use]
+pub fn config_path() -> PathBuf {
+    let lock = config_path_lock();
+    match lock.read() {
+        Ok(guard) => guard.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    }
+}
+
+/// Initializes the global configuration path to `dir.join("beetroot.yml")`,
+/// writes a commented default file if missing, parses it, and installs it into
+/// the global store.
+pub fn init_from_dir(dir: &Path) -> Result<Arc<BeetrootConfig>, String> {
+    let path = dir.join(CONFIG_FILE_NAME);
+    store_path(path.clone());
+    let loaded = load_or_create_at(&path)?;
+    let arc = Arc::new(loaded);
+    store_config(arc.clone());
+    Ok(arc)
+}
+
+/// Reloads `beetroot.yml` from the stored configuration path (or
+/// `./beetroot.yml` if not initialized), creating a default file if missing,
+/// and atomically updates the global store.
+pub fn reload() -> Result<Arc<BeetrootConfig>, String> {
+    let path = config_path();
+    let loaded = load_or_create_at(&path)?;
+    let arc = Arc::new(loaded);
+    store_config(arc.clone());
+    Ok(arc)
+}
+
+fn load_or_create_at(path: &Path) -> Result<BeetrootConfig, String> {
+    if !path.exists() {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+            && !parent.exists()
+        {
+            fs::create_dir_all(parent).map_err(|err| {
+                format!(
+                    "failed to create config directory {}: {err}",
+                    parent.display()
+                )
+            })?;
+        }
+        let default_yaml = BeetrootConfig::default().to_yaml();
+        fs::write(path, default_yaml).map_err(|err| {
+            format!(
+                "failed to write default config to {}: {err}",
+                path.display()
+            )
+        })?;
+    }
+
+    let content = fs::read_to_string(path)
+        .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+    parse_yaml(&content)
+}
+
+impl BeetrootConfig {
+    /// Serializes this configuration into a cleanly commented, Paper-style YAML
+    /// document suitable for writing to `beetroot.yml`.
+    #[must_use]
+    pub fn to_yaml(&self) -> String {
+        let mut out = String::with_capacity(1536);
+        out.push_str("# Beetroot Performance Configuration\n");
+        out.push_str("# Reload at runtime with: /beetroot reload\n\n");
+
+        out.push_str("networking:\n");
+        out.push_str(
+            "  # Soft cap (KiB) on pending outbound bytes before non-critical movement\n",
+        );
+        out.push_str(
+            "  # and metadata batches are skipped for a slow client (0 disables cap).\n",
+        );
+        let _ = writeln!(
+            out,
+            "  max-pending-movement-kb: {}",
+            self.networking.max_pending_movement_kb
+        );
+        out.push_str(
+            "  # Soft cap (KiB) on pending outbound bytes before new chunk batches are\n",
+        );
+        out.push_str("  # deferred for a slow client (0 disables cap).\n");
+        let _ = writeln!(
+            out,
+            "  max-pending-chunk-kb: {}",
+            self.networking.max_pending_chunk_kb
+        );
+        out.push_str("  # Skip sending tiny entity-push velocity deltas.\n");
+        let _ = writeln!(
+            out,
+            "  suppress-micro-push-velocity: {}\n",
+            self.networking.suppress_micro_push_velocity
+        );
+
+        out.push_str("entity-lod:\n");
+        write_lod_tier(&mut out, "players", &self.entity_lod.players);
+        write_lod_tier(&mut out, "mobs", &self.entity_lod.mobs);
+        out.push('\n');
+
+        out.push_str("entity-activation-range:\n");
+        let _ = writeln!(out, "  enabled: {}", self.entity_activation_range.enabled);
+        let _ = writeln!(out, "  monsters: {}", self.entity_activation_range.monsters);
+        let _ = writeln!(out, "  animals: {}", self.entity_activation_range.animals);
+        let _ = writeln!(out, "  raiders: {}", self.entity_activation_range.raiders);
+        let _ = writeln!(out, "  water: {}", self.entity_activation_range.water);
+        let _ = writeln!(
+            out,
+            "  villagers: {}",
+            self.entity_activation_range.villagers
+        );
+        let _ = writeln!(
+            out,
+            "  flying-monsters: {}",
+            self.entity_activation_range.flying_monsters
+        );
+        let _ = writeln!(out, "  misc: {}", self.entity_activation_range.misc);
+        let _ = writeln!(
+            out,
+            "  wake-up-inactive-interval-ticks: {}\n",
+            self.entity_activation_range.wake_up_inactive_interval_ticks
+        );
+
+        out.push_str("spawning:\n");
+        out.push_str("  # Evaluate natural mob spawn caps per player instead of globally.\n");
+        let _ = writeln!(
+            out,
+            "  per-player-mob-spawns: {}",
+            self.spawning.per_player_mob_spawns
+        );
+        let _ = writeln!(
+            out,
+            "  ticks-per-monster-spawns: {}",
+            self.spawning.ticks_per_monster_spawns
+        );
+        let _ = writeln!(
+            out,
+            "  ticks-per-animal-spawns: {}",
+            self.spawning.ticks_per_animal_spawns
+        );
+        let _ = writeln!(
+            out,
+            "  max-spawn-chunks-per-tick: {}",
+            self.spawning.max_spawn_chunks_per_tick
+        );
+        out.push_str("  # Per-category mob caps (matching vanilla category names).\n");
+        out.push_str("  mob-caps:\n");
+        let _ = writeln!(out, "    monster: {}", self.spawning.mob_caps.monster);
+        let _ = writeln!(out, "    creature: {}", self.spawning.mob_caps.creature);
+        let _ = writeln!(out, "    ambient: {}", self.spawning.mob_caps.ambient);
+        let _ = writeln!(out, "    axolotls: {}", self.spawning.mob_caps.axolotls);
+        let _ = writeln!(
+            out,
+            "    underground-water-creature: {}",
+            self.spawning.mob_caps.underground_water_creature
+        );
+        let _ = writeln!(
+            out,
+            "    water-creature: {}",
+            self.spawning.mob_caps.water_creature
+        );
+        let _ = writeln!(
+            out,
+            "    water-ambient: {}",
+            self.spawning.mob_caps.water_ambient
+        );
+
+        out
+    }
+}
+
+fn write_lod_tier(out: &mut String, name: &str, tier: &LodTierConfig) {
+    let _ = writeln!(out, "  {name}:");
+    let _ = writeln!(out, "    enabled: {}", tier.enabled);
+    let _ = writeln!(out, "    full-interval-ticks: {}", tier.full_interval_ticks);
+    let _ = writeln!(out, "    half-interval-ticks: {}", tier.half_interval_ticks);
+    let _ = writeln!(
+        out,
+        "    quarter-interval-ticks: {}",
+        tier.quarter_interval_ticks
+    );
+    let _ = writeln!(out, "    full-chunks: {}", tier.full_chunks);
+    let _ = writeln!(out, "    half-chunks: {}", tier.half_chunks);
+    let _ = writeln!(out, "    quarter-chunks: {}", tier.quarter_chunks);
+    let _ = writeln!(out, "    hide-chunks: {}", tier.hide_chunks);
+}
+
+/// Parses a `beetroot.yml` document on top of [`BeetrootConfig::default`].
+///
+/// Unknown sections and keys are ignored for forward compatibility. Invalid
+/// syntax or value types return a descriptive error message.
+pub fn parse_yaml(input: &str) -> Result<BeetrootConfig, String> {
+    let mut cfg = BeetrootConfig::default();
+    let mut sections: Vec<(usize, String)> = Vec::new();
+
+    for (idx, raw_line) in input.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = strip_yaml_comment(raw_line);
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        let leading = &line[..line.len() - line.trim_start().len()];
+        if leading.contains('\t') {
+            return Err(format!(
+                "line {line_no}: tabs are not allowed for indentation"
+            ));
+        }
+        let indent = leading.len();
+
+        while sections
+            .last()
+            .is_some_and(|(sec_indent, _)| *sec_indent >= indent)
+        {
+            sections.pop();
+        }
+
+        let Some((raw_key, raw_val)) = trimmed.split_once(':') else {
+            return Err(format!("line {line_no}: expected `key: value`"));
+        };
+        let key = normalize_key(unquote(raw_key.trim()));
+        if key.is_empty() {
+            return Err(format!("line {line_no}: empty key"));
+        }
+
+        let val_trimmed = raw_val.trim();
+        if val_trimmed.is_empty() {
+            sections.push((indent, key));
+            continue;
+        }
+
+        let value = unquote(val_trimmed);
+        apply_setting(&mut cfg, &sections, &key, value, line_no)?;
+    }
+
+    Ok(cfg)
+}
+
+fn normalize_key(raw: &str) -> String {
+    raw.trim().replace('_', "-").to_ascii_lowercase()
+}
+
+fn strip_yaml_comment(line: &str) -> &str {
+    let mut quote: Option<char> = None;
+    let mut prev_space = true;
+    for (idx, ch) in line.char_indices() {
+        match quote {
+            Some(q) if ch == q => {
+                quote = None;
+                prev_space = false;
+            }
+            Some(_) => {}
+            None if ch == '\'' || ch == '"' => {
+                quote = Some(ch);
+                prev_space = false;
+            }
+            None if ch == '#' && prev_space => {
+                return &line[..idx];
+            }
+            None => {
+                prev_space = ch.is_whitespace();
+            }
+        }
+    }
+    line
+}
+
+fn unquote(val: &str) -> &str {
+    let bytes = val.as_bytes();
+    if bytes.len() >= 2
+        && ((bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
+            || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\''))
+    {
+        &val[1..val.len() - 1]
+    } else {
+        val
+    }
+}
+
+fn parse_bool(value: &str, key_path: &str, line_no: usize) -> Result<bool, String> {
+    if value.eq_ignore_ascii_case("true")
+        || value.eq_ignore_ascii_case("yes")
+        || value.eq_ignore_ascii_case("on")
+    {
+        Ok(true)
+    } else if value.eq_ignore_ascii_case("false")
+        || value.eq_ignore_ascii_case("no")
+        || value.eq_ignore_ascii_case("off")
+    {
+        Ok(false)
+    } else {
+        Err(format!(
+            "line {line_no}: invalid boolean `{value}` for `{key_path}` (expected true/false)"
+        ))
+    }
+}
+
+fn parse_int<T>(value: &str, key_path: &str, line_no: usize) -> Result<T, String>
+where
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+{
+    value
+        .parse::<T>()
+        .map_err(|err| format!("line {line_no}: invalid number `{value}` for `{key_path}`: {err}"))
+}
+
+fn apply_setting(
+    cfg: &mut BeetrootConfig,
+    sections: &[(usize, String)],
+    key: &str,
+    value: &str,
+    line_no: usize,
+) -> Result<(), String> {
+    let path: Vec<&str> = sections.iter().map(|(_, s)| s.as_str()).collect();
+    match path.as_slice() {
+        ["networking"] => apply_networking(&mut cfg.networking, key, value, line_no),
+        ["entity-lod", "players"] => apply_lod_tier(
+            &mut cfg.entity_lod.players,
+            "entity-lod.players",
+            key,
+            value,
+            line_no,
+        ),
+        ["entity-lod", "mobs"] => apply_lod_tier(
+            &mut cfg.entity_lod.mobs,
+            "entity-lod.mobs",
+            key,
+            value,
+            line_no,
+        ),
+        ["entity-activation-range"] => {
+            apply_entity_activation_range(&mut cfg.entity_activation_range, key, value, line_no)
+        }
+        ["spawning"] => apply_spawning(&mut cfg.spawning, key, value, line_no),
+        ["spawning", "mob-caps"] => apply_mob_cap(&mut cfg.spawning.mob_caps, key, value, line_no),
+        _ => Ok(()),
+    }
+}
+
+fn apply_networking(
+    cfg: &mut BeetrootNetworkingConfig,
+    key: &str,
+    value: &str,
+    line_no: usize,
+) -> Result<(), String> {
+    match key {
+        "max-pending-movement-kb" => {
+            cfg.max_pending_movement_kb =
+                parse_int(value, "networking.max-pending-movement-kb", line_no)?;
+        }
+        "max-pending-chunk-kb" => {
+            cfg.max_pending_chunk_kb =
+                parse_int(value, "networking.max-pending-chunk-kb", line_no)?;
+        }
+        "suppress-micro-push-velocity" => {
+            cfg.suppress_micro_push_velocity =
+                parse_bool(value, "networking.suppress-micro-push-velocity", line_no)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn apply_lod_tier(
+    tier: &mut LodTierConfig,
+    prefix: &str,
+    key: &str,
+    value: &str,
+    line_no: usize,
+) -> Result<(), String> {
+    let full_key = format!("{prefix}.{key}");
+    match key {
+        "enabled" => tier.enabled = parse_bool(value, &full_key, line_no)?,
+        "full-interval-ticks" => tier.full_interval_ticks = parse_int(value, &full_key, line_no)?,
+        "half-interval-ticks" => tier.half_interval_ticks = parse_int(value, &full_key, line_no)?,
+        "quarter-interval-ticks" => {
+            tier.quarter_interval_ticks = parse_int(value, &full_key, line_no)?;
+        }
+        "full-chunks" => tier.full_chunks = parse_int(value, &full_key, line_no)?,
+        "half-chunks" => tier.half_chunks = parse_int(value, &full_key, line_no)?,
+        "quarter-chunks" => tier.quarter_chunks = parse_int(value, &full_key, line_no)?,
+        "hide-chunks" => tier.hide_chunks = parse_int(value, &full_key, line_no)?,
+        _ => {}
+    }
+    Ok(())
+}
+
+fn apply_entity_activation_range(
+    cfg: &mut EntityActivationRangeConfig,
+    key: &str,
+    value: &str,
+    line_no: usize,
+) -> Result<(), String> {
+    let full_key = format!("entity-activation-range.{key}");
+    match key {
+        "enabled" => cfg.enabled = parse_bool(value, &full_key, line_no)?,
+        "monsters" => cfg.monsters = parse_int(value, &full_key, line_no)?,
+        "animals" => cfg.animals = parse_int(value, &full_key, line_no)?,
+        "raiders" => cfg.raiders = parse_int(value, &full_key, line_no)?,
+        "water" => cfg.water = parse_int(value, &full_key, line_no)?,
+        "villagers" => cfg.villagers = parse_int(value, &full_key, line_no)?,
+        "flying-monsters" => cfg.flying_monsters = parse_int(value, &full_key, line_no)?,
+        "misc" => cfg.misc = parse_int(value, &full_key, line_no)?,
+        "wake-up-inactive-interval-ticks" => {
+            cfg.wake_up_inactive_interval_ticks = parse_int(value, &full_key, line_no)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn apply_spawning(
+    cfg: &mut BeetrootSpawningConfig,
+    key: &str,
+    value: &str,
+    line_no: usize,
+) -> Result<(), String> {
+    match key {
+        "per-player-mob-spawns" => {
+            cfg.per_player_mob_spawns =
+                parse_bool(value, "spawning.per-player-mob-spawns", line_no)?;
+        }
+        "ticks-per-monster-spawns" => {
+            cfg.ticks_per_monster_spawns =
+                parse_int(value, "spawning.ticks-per-monster-spawns", line_no)?;
+        }
+        "ticks-per-animal-spawns" => {
+            cfg.ticks_per_animal_spawns =
+                parse_int(value, "spawning.ticks-per-animal-spawns", line_no)?;
+        }
+        "max-spawn-chunks-per-tick" => {
+            cfg.max_spawn_chunks_per_tick =
+                parse_int(value, "spawning.max-spawn-chunks-per-tick", line_no)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn apply_mob_cap(
+    caps: &mut MobCapsConfig,
+    key: &str,
+    value: &str,
+    line_no: usize,
+) -> Result<(), String> {
+    let full_key = format!("spawning.mob-caps.{key}");
+    match key {
+        "monster" => caps.monster = parse_int(value, &full_key, line_no)?,
+        "creature" => caps.creature = parse_int(value, &full_key, line_no)?,
+        "ambient" => caps.ambient = parse_int(value, &full_key, line_no)?,
+        "axolotls" => caps.axolotls = parse_int(value, &full_key, line_no)?,
+        "underground-water-creature" => {
+            caps.underground_water_creature = parse_int(value, &full_key, line_no)?;
+        }
+        "water-creature" => caps.water_creature = parse_int(value, &full_key, line_no)?,
+        "water-ambient" => caps.water_ambient = parse_int(value, &full_key, line_no)?,
+        _ => {}
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BeetrootConfig, load_or_create_at, parse_yaml};
+
+    #[test]
+    fn default_yaml_round_trips() {
+        let default = BeetrootConfig::default();
+        let yaml = default.to_yaml();
+        let parsed = parse_yaml(&yaml).unwrap();
+        assert_eq!(parsed, default);
+    }
+
+    #[test]
+    fn partial_override_and_unknown_keys() {
+        let yaml = r#"
+# Custom overrides
+unknown-top:
+  ignored: 123
+
+networking:
+  max-pending-movement-kb: "2048" # inline comment
+  max_pending_chunk_kb: 4096
+  extra-flag: true
+
+entity-lod:
+  players:
+    full-chunks: 4
+    enabled: false
+  mobs:
+    hide_chunks: 10
+    unknown_field: 'hello # not a comment'
+
+entity-activation-range:
+  enabled: false
+  monsters: 40
+  flying_monsters: 36
+  wake_up_inactive_interval_ticks: 40
+
+spawning:
+  per-player-mob-spawns: false
+  ticks_per_monster_spawns: 4
+  ticks-per-animal-spawns: 200
+  max-spawn-chunks-per-tick: 1024
+  mob-caps:
+    monster: 50
+    underground_water_creature: 4
+    future-category: 99
+"#;
+        let cfg = parse_yaml(yaml).unwrap();
+        let default = BeetrootConfig::default();
+        assert_eq!(cfg.networking.max_pending_movement_kb, 2048);
+        assert_eq!(cfg.networking.max_pending_chunk_kb, 4096);
+        assert_eq!(
+            cfg.networking.suppress_micro_push_velocity,
+            default.networking.suppress_micro_push_velocity
+        );
+        assert!(!cfg.entity_lod.players.enabled);
+        assert_eq!(cfg.entity_lod.players.full_chunks, 4);
+        assert_eq!(
+            cfg.entity_lod.players.half_chunks,
+            default.entity_lod.players.half_chunks
+        );
+        assert_eq!(cfg.entity_lod.mobs.hide_chunks, 10);
+        assert!(!cfg.entity_activation_range.enabled);
+        assert_eq!(cfg.entity_activation_range.monsters, 40);
+        assert_eq!(cfg.entity_activation_range.flying_monsters, 36);
+        assert_eq!(
+            cfg.entity_activation_range.wake_up_inactive_interval_ticks,
+            40
+        );
+        assert_eq!(
+            cfg.entity_activation_range.animals,
+            default.entity_activation_range.animals
+        );
+        assert!(!cfg.spawning.per_player_mob_spawns);
+        assert_eq!(cfg.spawning.ticks_per_monster_spawns, 4);
+        assert_eq!(cfg.spawning.ticks_per_animal_spawns, 200);
+        assert_eq!(cfg.spawning.max_spawn_chunks_per_tick, 1024);
+        assert_eq!(cfg.spawning.mob_caps.monster, 50);
+        assert_eq!(cfg.spawning.mob_caps.underground_water_creature, 4);
+        assert_eq!(
+            cfg.spawning.mob_caps.water_ambient,
+            default.spawning.mob_caps.water_ambient
+        );
+    }
+
+    #[test]
+    fn invalid_values_return_helpful_errors() {
+        let err = parse_yaml("networking:\n  max-pending-movement-kb: nope\n").unwrap_err();
+        assert!(err.contains("line 2"), "{err}");
+        assert!(err.contains("max-pending-movement-kb"), "{err}");
+
+        let err = parse_yaml("spawning:\n  per-player-mob-spawns: maybe\n").unwrap_err();
+        assert!(err.contains("line 2"), "{err}");
+        assert!(err.contains("boolean"), "{err}");
+
+        let err = parse_yaml("entity-activation-range:\n  monsters: bad\n").unwrap_err();
+        assert!(err.contains("line 2"), "{err}");
+        assert!(err.contains("entity-activation-range.monsters"), "{err}");
+    }
+
+    #[test]
+    fn distance_helpers_and_mob_cap_lookup() {
+        let cfg = BeetrootConfig::default();
+        assert_eq!(cfg.entity_lod.players.full_dist_sq(), 48.0 * 48.0);
+        assert_eq!(cfg.entity_lod.players.half_dist_sq(), 96.0 * 96.0);
+        assert_eq!(cfg.entity_lod.players.quarter_dist_sq(), 144.0 * 144.0);
+        assert_eq!(cfg.spawning.mob_caps.cap_for_category_name("monster", 70), 35);
+        assert_eq!(
+            cfg.spawning.mob_caps.cap_for_category_name("misc", 999),
+            999
+        );
+        assert_eq!(
+            cfg.entity_activation_range.range_for_category("monster"),
+            32
+        );
+        assert_eq!(
+            cfg.entity_activation_range.range_for_category("creature"),
+            24
+        );
+        assert_eq!(
+            cfg.entity_activation_range
+                .range_for_category("water_creature"),
+            16
+        );
+        assert_eq!(
+            cfg.entity_activation_range
+                .range_for_category("water_ambient"),
+            16
+        );
+        assert_eq!(
+            cfg.entity_activation_range
+                .range_for_category("underground_water_creature"),
+            16
+        );
+        assert_eq!(
+            cfg.entity_activation_range.range_for_category("axolotls"),
+            16
+        );
+        assert_eq!(
+            cfg.entity_activation_range.range_for_category("ambient"),
+            16
+        );
+        assert_eq!(
+            cfg.entity_activation_range.range_for_category("unknown"),
+            16
+        );
+    }
+
+    #[test]
+    fn load_or_create_writes_default_and_reloads_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("beetroot.yml");
+        assert!(!path.exists());
+
+        let initial = load_or_create_at(&path).unwrap();
+        assert!(path.exists());
+        assert_eq!(initial, BeetrootConfig::default());
+
+        let custom = BeetrootConfig {
+            networking: super::BeetrootNetworkingConfig {
+                max_pending_movement_kb: 512,
+                max_pending_chunk_kb: 1536,
+                ..super::BeetrootNetworkingConfig::default()
+            },
+            entity_activation_range: super::EntityActivationRangeConfig {
+                monsters: 48,
+                wake_up_inactive_interval_ticks: 10,
+                ..super::EntityActivationRangeConfig::default()
+            },
+            spawning: super::BeetrootSpawningConfig {
+                ticks_per_monster_spawns: 5,
+                max_spawn_chunks_per_tick: 512,
+                mob_caps: super::MobCapsConfig {
+                    monster: 20,
+                    ..super::MobCapsConfig::default()
+                },
+                ..super::BeetrootSpawningConfig::default()
+            },
+            ..BeetrootConfig::default()
+        };
+        std::fs::write(&path, custom.to_yaml()).unwrap();
+
+        let reloaded = load_or_create_at(&path).unwrap();
+        assert_eq!(reloaded, custom);
+    }
+}

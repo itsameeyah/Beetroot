@@ -2,9 +2,13 @@
 
 use crate::entity::{EntityBase, player::Player};
 use crate::world::World;
+use crate::world::chunker::is_within_chebyshev_distance;
 use crate::world::entities::entity_islands;
 use pumpkin_data::entity::EntityType;
-use pumpkin_util::math::{boundingbox::BoundingBox, position::BlockPos, vector3::Vector3};
+use pumpkin_util::GameMode;
+use pumpkin_util::math::{
+    boundingbox::BoundingBox, position::BlockPos, vector2::Vector2, vector3::Vector3,
+};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -174,28 +178,134 @@ impl World {
             .collect::<_>()
     }
 
+    /// Returns `true` if at least one non-spectator player is present in this world.
+    #[must_use]
+    pub fn has_any_non_spectator_player(&self) -> bool {
+        let grid = self.spatial_players.load();
+        let players = self.players.load();
+        if Arc::ptr_eq(&grid.players, &players) {
+            return grid.has_any_non_spectator();
+        }
+        players
+            .iter()
+            .any(|player| player.gamemode.load() != GameMode::Spectator)
+    }
+
+    /// Returns the squared 3D distance to the nearest non-spectator player within `max_radius`.
+    #[must_use]
+    pub fn nearest_non_spectator_player_dist_sq(
+        &self,
+        pos: Vector3<f64>,
+        max_radius: f64,
+    ) -> Option<f64> {
+        if max_radius.is_nan() || max_radius < 0.0 {
+            return None;
+        }
+        let max_radius_sq = max_radius * max_radius;
+        let grid = self.spatial_players.load();
+        let players = self.players.load();
+        if Arc::ptr_eq(&grid.players, &players) {
+            return grid.nearest_non_spectator_dist_sq(pos, max_radius_sq);
+        }
+        let mut min_dist_sq = f64::INFINITY;
+        for player in players.iter() {
+            if player.gamemode.load() == GameMode::Spectator {
+                continue;
+            }
+            let dist_sq = player.get_entity().pos.load().squared_distance_to_vec(&pos);
+            if dist_sq < min_dist_sq {
+                min_dist_sq = dist_sq;
+            }
+        }
+        (min_dist_sq <= max_radius_sq).then_some(min_dist_sq)
+    }
+
+    /// Returns `true` if any non-spectator player is within 3D distance `radius` of `pos`.
+    #[must_use]
+    pub fn has_non_spectator_player_within(&self, pos: Vector3<f64>, radius: f64) -> bool {
+        if radius.is_nan() || radius < 0.0 {
+            return false;
+        }
+        let radius_sq = radius * radius;
+        let grid = self.spatial_players.load();
+        let players = self.players.load();
+        if Arc::ptr_eq(&grid.players, &players) {
+            return grid.has_non_spectator_within(pos, radius_sq);
+        }
+        players.iter().any(|player| {
+            player.gamemode.load() != GameMode::Spectator
+                && player.get_entity().pos.load().squared_distance_to_vec(&pos) <= radius_sq
+        })
+    }
+
+    /// Visits every player within 3D Euclidean distance `radius` of `pos`, passing
+    /// `(&Arc<Player>, dist_sq)` to `f`.
+    pub fn for_each_player_in_radius<F>(&self, pos: Vector3<f64>, radius: f64, mut f: F)
+    where
+        F: FnMut(&Arc<Player>, f64),
+    {
+        if radius.is_nan() || radius < 0.0 {
+            return;
+        }
+        let grid = self.spatial_players.load();
+        let players = self.players.load();
+        if Arc::ptr_eq(&grid.players, &players) {
+            grid.for_each_player_in_radius(pos, radius, f);
+            return;
+        }
+        let radius_sq = radius * radius;
+        for player in players.iter() {
+            let dist_sq = player.get_entity().pos.load().squared_distance_to_vec(&pos);
+            if dist_sq <= radius_sq {
+                f(player, dist_sq);
+            }
+        }
+    }
+
+    /// Visits every player whose chunk is within 2D Chebyshev distance `chunk_radius`
+    /// of `chunk_pos` (ignoring Y).
+    pub fn for_each_player_in_chunk_radius<F>(
+        &self,
+        chunk_pos: Vector2<i32>,
+        chunk_radius: i32,
+        mut f: F,
+    ) where
+        F: FnMut(&Arc<Player>),
+    {
+        if chunk_radius < 0 {
+            return;
+        }
+        let grid = self.spatial_players.load();
+        let players = self.players.load();
+        if Arc::ptr_eq(&grid.players, &players) {
+            grid.for_each_player_in_chunk_radius(chunk_pos, chunk_radius, f);
+            return;
+        }
+        for player in players.iter() {
+            if is_within_chebyshev_distance(
+                chunk_pos,
+                player.get_entity().chunk_pos.load(),
+                chunk_radius,
+            ) {
+                f(player);
+            }
+        }
+    }
+
     /// Gets the nearby players around a given world position.
     /// It "creates" a sphere and checks if whether players are inside
-    /// and returns a `HashMap` where the UUID is the key and the `Player`
-    /// object is the value.
+    /// and returns a `Vec` of players in range.
     ///
     /// # Arguments
     /// * `pos`: The center of the sphere.
     /// * `radius`: The radius of the sphere. The higher the radius, the more area will be checked (in every direction).
     pub fn get_nearby_players(&self, pos: Vector3<f64>, radius: f64) -> Vec<Arc<Player>> {
-        let radius_squared = radius.powi(2);
-
-        self.players
-            .load()
-            .iter()
-            .filter_map(|player| {
-                let player_pos = player.get_entity().pos.load();
-                (player_pos.squared_distance_to_vec(&pos) <= radius_squared).then(|| {
-                    entity_islands::check_reached(player.entity_id());
-                    player.clone()
-                })
-            })
-            .collect()
+        let mut nearby = Vec::new();
+        self.for_each_player_in_radius(pos, radius, |player, _dist_sq| {
+            entity_islands::check_reached(player.entity_id());
+            nearby.push(player.clone());
+        });
+        nearby
     }
 
     pub fn get_nearby_entities(
@@ -226,16 +336,19 @@ impl World {
         radius: f64,
         predicate: impl Fn(&Arc<Player>) -> bool,
     ) -> Option<Arc<Player>> {
-        self.get_nearby_players(pos, radius)
-            .into_iter()
-            .filter(|player| predicate(player))
-            .min_by(|a, b| {
-                a.get_entity()
-                    .pos
-                    .load()
-                    .squared_distance_to_vec(&pos)
-                    .total_cmp(&b.get_entity().pos.load().squared_distance_to_vec(&pos))
-            })
+        let mut best: Option<(f64, Arc<Player>)> = None;
+        self.for_each_player_in_radius(pos, radius, |player, dist_sq| {
+            if best
+                .as_ref()
+                .is_none_or(|(best_dist_sq, _)| dist_sq < *best_dist_sq)
+            {
+                entity_islands::check_reached(player.entity_id());
+                if predicate(player) {
+                    best = Some((dist_sq, player.clone()));
+                }
+            }
+        });
+        best.map(|(_, player)| player)
     }
 
     /// Closest entity that satisfies `predicate`. See [`Self::get_nearest_player`] for why this is

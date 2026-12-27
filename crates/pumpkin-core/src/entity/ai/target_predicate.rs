@@ -113,6 +113,30 @@ impl TargetPredicate {
             return false;
         }
 
+        // Fast upper-bound distance check before predicate, attack, alliance,
+        // equipment-locking visibility scaling, and line-of-sight raycasts.
+        let cached_dist_sq = if let Some(tester_ref) = tester
+            && self.base_max_distance > 0.0
+        {
+            let upper_modifier = if self.use_distance_scaling_factor {
+                f64::from(pumpkin_data::data_component_impl::MobVisibilityImpl::MAX_VISIBILITY)
+            } else {
+                1.0
+            };
+            let upper_max_dist = (self.base_max_distance * upper_modifier).max(MIN_DISTANCE);
+            let dist_sq = tester_ref
+                .get_entity()
+                .pos
+                .load()
+                .squared_distance_to_vec(&target.get_entity().pos.load());
+            if dist_sq > upper_max_dist * upper_max_dist {
+                return false;
+            }
+            Some(dist_sq)
+        } else {
+            None
+        };
+
         // Vanilla runs the selector before the attack, range and sight checks.
         if let Some(predicate) = &self.predicate
             && !predicate(target_living, world)
@@ -139,18 +163,16 @@ impl TargetPredicate {
             return false;
         }
 
-        if self.base_max_distance > 0.0 {
-            let modifier = if self.use_distance_scaling_factor {
-                target_living.visibility_percent(Some(tester.get_entity().entity_type))
-            } else {
-                1.0
-            };
+        if self.base_max_distance > 0.0 && self.use_distance_scaling_factor {
+            let modifier = target_living.visibility_percent(Some(tester.get_entity().entity_type));
             let max_dist = (self.base_max_distance * modifier).max(MIN_DISTANCE);
-            let dist_sq = tester
-                .get_entity()
-                .pos
-                .load()
-                .squared_distance_to_vec(&target.get_entity().pos.load());
+            let dist_sq = cached_dist_sq.unwrap_or_else(|| {
+                tester
+                    .get_entity()
+                    .pos
+                    .load()
+                    .squared_distance_to_vec(&target.get_entity().pos.load())
+            });
 
             if dist_sq > max_dist * max_dist {
                 return false;

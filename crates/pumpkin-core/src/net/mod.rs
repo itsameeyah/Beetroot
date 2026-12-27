@@ -126,7 +126,7 @@ pub enum PacketHandlerResult {
 }
 
 /// Maximum payload bytes that may be queued for a client before it is considered stalled/overflowing and disconnected.
-pub const MAX_PENDING_BYTES: usize = 64 * 1024 * 1024; // 64 MB
+pub const MAX_PENDING_BYTES: usize = 16 * 1024 * 1024; // 16 MB
 
 /// Defensively decrement an atomic pending byte counter without underflowing.
 #[inline]

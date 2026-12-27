@@ -5,7 +5,7 @@ use rayon::prelude::*;
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use std::collections::VecDeque;
 use std::num::NonZero;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 use tracing::warn;
 
@@ -32,9 +32,7 @@ const MAX_ENCODE_ATTEMPTS: u8 = 3;
 const CANCELLED_RETRY_TICKS: u64 = 20;
 /// Only sweep dead (`strong_count == 0`) entries from the shared encoded chunk cache
 /// once it exceeds this size.
-const ENCODED_CHUNK_CACHE_EVICT_THRESHOLD: usize = 16_384;
-/// Number of new cache inserts between eviction sweeps once over threshold.
-const ENCODED_CHUNK_CACHE_EVICT_STRIDE: usize = 1_024;
+pub const ENCODED_CHUNK_CACHE_EVICT_THRESHOLD: usize = 65_536;
 
 pub struct PreparedChunk {
     pub position: Vector2<i32>,
@@ -692,8 +690,6 @@ impl ChunkSender {
         batch: &PreparedBatch,
         cache: &dashmap::DashMap<Vector2<i32>, EncodedChunk>,
     ) -> Vec<EncodedChunk> {
-        static CACHE_INSERTS_SINCE_SWEEP: AtomicUsize = AtomicUsize::new(0);
-
         let mut output = Vec::with_capacity(batch.chunks.len());
         let mut misses = Vec::new();
 
@@ -726,31 +722,17 @@ impl ChunkSender {
 
             let encoded = EncodedChunk::new(pos, Bytes::from(chunk_buf), chunk);
             cache.insert(pos, encoded.clone());
-            if cache.len() > ENCODED_CHUNK_CACHE_EVICT_THRESHOLD
-                && CACHE_INSERTS_SINCE_SWEEP
-                    .fetch_add(1, Ordering::Relaxed)
-                    .is_multiple_of(ENCODED_CHUNK_CACHE_EVICT_STRIDE)
-            {
-                cache.retain(|_, entry| entry.chunk_ref.strong_count() > 0);
-            }
             Some(encoded)
         };
 
-        let encoded_misses: Vec<Option<EncodedChunk>> = if misses.len() < 4 {
-            misses
-                .iter()
-                .map(|&idx| encode_candidate(&batch.chunks[idx]))
-                .collect()
-        } else {
-            misses
-                .par_iter()
-                .map(|&idx| encode_candidate(&batch.chunks[idx]))
-                .collect()
-        };
+        let encoded_misses: Vec<(usize, Option<EncodedChunk>)> = misses
+            .into_iter()
+            .map(|idx| (idx, encode_candidate(&batch.chunks[idx])))
+            .collect();
 
-        let mut merged = Vec::with_capacity(output.len() + misses.len());
+        let mut merged = Vec::with_capacity(output.len() + encoded_misses.len());
         let mut hits = output.into_iter();
-        let mut miss_iter = misses.into_iter().zip(encoded_misses).peekable();
+        let mut miss_iter = encoded_misses.into_iter().peekable();
         for idx in 0..batch.chunks.len() {
             if miss_iter.peek().is_some_and(|(miss_idx, _)| *miss_idx == idx) {
                 if let Some((_, Some(encoded))) = miss_iter.next() {

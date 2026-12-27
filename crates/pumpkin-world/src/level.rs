@@ -28,6 +28,8 @@ use pumpkin_data::dimension::Dimension;
 use pumpkin_data::{Block, BlockStateId, block_properties::has_random_ticks, fluid::Fluid};
 use pumpkin_util::math::{position::BlockPos, vector2::Vector2};
 use pumpkin_util::world_seed::Seed;
+use rand::RngExt;
+use rayon::prelude::*;
 use rustc_hash::{FxBuildHasher, FxHashSet};
 use std::hash::Hash;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
@@ -105,7 +107,10 @@ pub struct Level {
     loaded_entity_chunks: Arc<DashMap<Vector2<i32>, SyncEntityChunk, FxBuildHasher>>,
     /// Chunks that may hold scheduled ticks. A plain set: iterating a `DashSet` allocates
     /// per shard, every tick. Lock order: `loaded_chunks` shard, this set, then a scheduler.
+    /// Chunks with pending scheduled ticks, updated via `track_scheduled_chunk` / `untrack_idle_chunk`.
     scheduled_chunks: Mutex<FxHashSet<Vector2<i32>>>,
+    /// Monotonic version bumped whenever `scheduled_chunks` changes (inserted or removed).
+    scheduled_chunks_version: AtomicU64,
     /// Entity chunks loaded or unloaded since the last level tick started.
     entity_tick_updates: Mutex<FxHashSet<Vector2<i32>>>,
     /// Chunks whose entities were live at the start of this level tick. Not stored in the
@@ -155,6 +160,7 @@ pub struct TickData {
     pub random_ticks: Vec<RandomTickSample>,
     pub chunks_waiting_for_entities: Vec<Vector2<i32>>,
     scheduled_chunks: Vec<Vector2<i32>>,
+    scheduled_chunks_version: Option<u64>,
     entity_tick_updates: FxHashSet<Vector2<i32>>,
     merge: ChunkTickMerge,
 }
@@ -165,6 +171,7 @@ impl TickData {
         self.fluid_ticks.clear();
         self.random_ticks.clear();
         self.scheduled_chunks.clear();
+        self.scheduled_chunks_version = None;
         self.chunks_waiting_for_entities.clear();
     }
 }
@@ -457,6 +464,7 @@ impl Level {
             tick_dispatches: Mutex::default(),
             loaded_entity_chunks: Arc::default(),
             scheduled_chunks: Mutex::default(),
+            scheduled_chunks_version: AtomicU64::new(0),
             entity_tick_updates: Mutex::default(),
             entity_ready_chunks: Mutex::default(),
             chunk_loading: Mutex::new(ChunkLoading::new(level_channel.clone())),
@@ -763,6 +771,60 @@ impl Level {
         });
     }
 
+    fn collect_random_tick_samples(
+        &self,
+        pos: Vector2<i32>,
+        samples_per_section: i64,
+        rng: &mut impl RngExt,
+        out: &mut Vec<RandomTickSample>,
+    ) {
+        let Some(chunk) = self.loaded_chunks.get(&pos) else {
+            return;
+        };
+        let chunk = chunk.value();
+        // Use the bitmask to skip sections before taking the block_sections read lock.
+        let mask = chunk.section.randomly_ticking_mask.load();
+        if !mask.iter().any(|&word| word != 0) {
+            return;
+        }
+        let chunk_x_base = chunk.x * 16;
+        let chunk_z_base = chunk.z * 16;
+        let section_count = chunk.section.count;
+        let sections = chunk
+            .section
+            .block_sections
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let min_y = chunk.section.min_y;
+
+        for i in crate::chunk::iter_random_tick_sections(mask)
+            .take_while(|&i| i < section_count.min(sections.len()))
+        {
+            let y_base = min_y + (i as i32 * 16);
+            for _ in 0..samples_per_section {
+                let r = rng.random::<u32>();
+                let x_offset = (r & 0xF) as usize;
+                let z_offset = (r >> 8 & 0xF) as usize;
+                let y_in_section = ((r >> 4) & 0xF) as usize;
+
+                let block_state_id = sections[i].get(x_offset, y_in_section, z_offset);
+                let tick_block = has_random_ticks(block_state_id);
+                let tick_fluid = has_random_ticking_fluid(block_state_id);
+                if tick_block || tick_fluid {
+                    out.push(RandomTickSample {
+                        position: BlockPos::new(
+                            chunk_x_base + x_offset as i32,
+                            y_base + y_in_section as i32,
+                            chunk_z_base + z_offset as i32,
+                        ),
+                        tick_block,
+                        tick_fluid,
+                    });
+                }
+            }
+        }
+    }
+
     /// Advances the level tick and fills `ticks` (cleared first) with the due random and block
     /// ticks. The fluid ticks come from `collect_fluid_ticks` once the block ticks ran.
     pub fn get_tick_data(
@@ -771,56 +833,49 @@ impl Level {
         active_chunks: &FxHashSet<Vector2<i32>>,
         random_tick_speed: i64,
     ) {
+        const PARALLEL_THRESHOLD: usize = 128;
+        const BATCH_SIZE: usize = 256;
+
         let samples_per_section = random_tick_speed.max(0);
         ticks.clear();
-        ticks.random_ticks.reserve(active_chunks.len() * 3);
         self.tick_clock.fetch_add(1, Ordering::Relaxed);
         self.apply_entity_tick_updates(ticks);
 
         // 1. Process active chunks (random ticks, block entities)
-        for pos in active_chunks {
-            if let Some(chunk) = self.loaded_chunks.get(pos) {
-                let chunk = chunk.value();
-                let chunk_x_base = chunk.x * 16;
-                let chunk_z_base = chunk.z * 16;
-                let section_count = chunk.section.count;
-
-                // Use the bitmask to skip sections
-                let mask = chunk.section.randomly_ticking_mask.load();
-                if mask.iter().any(|&word| word != 0) {
-                    let sections = chunk
-                        .section
-                        .block_sections
-                        .read()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let min_y = chunk.section.min_y;
-
-                    for i in crate::chunk::iter_random_tick_sections(mask)
-                        .take_while(|&i| i < section_count.min(sections.len()))
-                    {
-                        let y_base = min_y + (i as i32 * 16);
-                        for _ in 0..samples_per_section {
-                            let r = rand::random::<u32>();
-                            let x_offset = (r & 0xF) as usize;
-                            let z_offset = (r >> 8 & 0xF) as usize;
-                            let y_in_section = ((r >> 4) & 0xF) as usize;
-
-                            let block_state_id = sections[i].get(x_offset, y_in_section, z_offset);
-                            let tick_block = has_random_ticks(block_state_id);
-                            let tick_fluid = has_random_ticking_fluid(block_state_id);
-                            if tick_block || tick_fluid {
-                                ticks.random_ticks.push(RandomTickSample {
-                                    position: BlockPos::new(
-                                        chunk_x_base + x_offset as i32,
-                                        y_base + y_in_section as i32,
-                                        chunk_z_base + z_offset as i32,
-                                    ),
-                                    tick_block,
-                                    tick_fluid,
-                                });
-                            }
+        if samples_per_section > 0 {
+            if active_chunks.len() >= PARALLEL_THRESHOLD {
+                let positions: Vec<Vector2<i32>> = active_chunks.iter().copied().collect();
+                let batches: Vec<Vec<RandomTickSample>> = positions
+                    .par_chunks(BATCH_SIZE)
+                    .map(|batch| {
+                        let mut rng = rand::rng();
+                        let mut local = Vec::new();
+                        for &pos in batch {
+                            self.collect_random_tick_samples(
+                                pos,
+                                samples_per_section,
+                                &mut rng,
+                                &mut local,
+                            );
                         }
-                    }
+                        local
+                    })
+                    .collect();
+                let total: usize = batches.iter().map(Vec::len).sum();
+                ticks.random_ticks.reserve(total);
+                for batch in batches {
+                    ticks.random_ticks.extend(batch);
+                }
+            } else {
+                ticks.random_ticks.reserve(active_chunks.len() * 3);
+                let mut rng = rand::rng();
+                for &pos in active_chunks {
+                    self.collect_random_tick_samples(
+                        pos,
+                        samples_per_section,
+                        &mut rng,
+                        &mut ticks.random_ticks,
+                    );
                 }
             }
         }
@@ -873,14 +928,16 @@ impl Level {
                 };
                 if idle(chunk.value()) {
                     let mut scheduled = self.lock_scheduled_chunks();
-                    if idle(chunk.value()) {
-                        scheduled.remove(&pos);
+                    if idle(chunk.value()) && scheduled.remove(&pos) {
+                        self.scheduled_chunks_version
+                            .fetch_add(1, Ordering::Release);
                     }
                 }
-            } else if let dashmap::mapref::entry::Entry::Vacant(_entry) =
-                self.loaded_chunks.entry(pos)
+            } else if !self.loaded_chunks.contains_key(&pos)
+                && self.lock_scheduled_chunks().remove(&pos)
             {
-                self.lock_scheduled_chunks().remove(&pos);
+                self.scheduled_chunks_version
+                    .fetch_add(1, Ordering::Release);
             }
         }
     }
@@ -888,13 +945,19 @@ impl Level {
     /// Copies `scheduled_chunks`, sorted so ties between chunks are reproducible. The set lock
     /// must not be held while locking `loaded_chunks`.
     fn snapshot_scheduled_chunks(&self, ticks: &mut TickData) {
+        let current_version = self.scheduled_chunks_version.load(Ordering::Acquire);
+        if ticks.scheduled_chunks_version == Some(current_version) {
+            return;
+        }
         ticks.scheduled_chunks.clear();
-        ticks
-            .scheduled_chunks
-            .extend(self.lock_scheduled_chunks().iter());
+        let scheduled = self.lock_scheduled_chunks();
+        ticks.scheduled_chunks.extend(scheduled.iter());
+        let snapshotted_version = self.scheduled_chunks_version.load(Ordering::Relaxed);
+        drop(scheduled);
         ticks
             .scheduled_chunks
             .sort_unstable_by_key(|pos| (pos.x, pos.y));
+        ticks.scheduled_chunks_version = Some(snapshotted_version);
     }
 
     /// Vanilla `LevelTicks.tick` for one queue type. A chunk starts counting down its saved
@@ -997,7 +1060,10 @@ impl Level {
 
     /// Lets the level tick look at this chunk's scheduled ticks.
     pub fn track_scheduled_chunk(&self, pos: Vector2<i32>) {
-        self.lock_scheduled_chunks().insert(pos);
+        if self.lock_scheduled_chunks().insert(pos) {
+            self.scheduled_chunks_version
+                .fetch_add(1, Ordering::Release);
+        }
     }
 
     /// Stops looking at a chunk once it has no scheduled ticks left.
@@ -1006,8 +1072,10 @@ impl Level {
         let mut scheduled = self.lock_scheduled_chunks();
         if chunk
             .is_none_or(|chunk| !chunk.block_ticks.has_ticks() && !chunk.fluid_ticks.has_ticks())
+            && scheduled.remove(&pos)
         {
-            scheduled.remove(&pos);
+            self.scheduled_chunks_version
+                .fetch_add(1, Ordering::Release);
         }
     }
 

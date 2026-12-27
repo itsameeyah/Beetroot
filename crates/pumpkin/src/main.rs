@@ -64,7 +64,9 @@ async fn main() {
     }
 
     match command {
-        StartupCommand::DedicatedServer(options) => dedicated_server::run(options).await,
+        StartupCommand::DedicatedServer(options) => {
+            dedicated_server::run(options).await;
+        }
         StartupCommand::GameTestServer(options) => {
             if let Err(error) = game_test_server::run(options).await {
                 tracing::error!("{error}");

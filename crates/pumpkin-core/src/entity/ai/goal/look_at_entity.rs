@@ -126,20 +126,12 @@ impl LookAtEntityGoal {
     }
 
     fn create_target_predicate(
-        mob_weak: Weak<dyn Mob>,
-        target_match: TargetMatch,
+        _mob_weak: Weak<dyn Mob>,
+        _target_match: TargetMatch,
         range: f32,
     ) -> TargetPredicate {
         let mut target_predicate = TargetPredicate::create_non_attackable();
         target_predicate.base_max_distance = f64::from(range);
-        if target_match.is_player() {
-            target_predicate.set_predicate(move |living_entity, _world| {
-                mob_weak.upgrade().is_some_and(|mob_arc| {
-                    let predicate = EntityPredicate::Rides(mob_arc.get_entity());
-                    predicate.test(&living_entity.entity)
-                })
-            });
-        }
         target_predicate
     }
 }
@@ -196,10 +188,12 @@ impl Goal for LookAtEntityGoal {
 
         // The conditions filter the candidates instead of being applied to the nearest one.
         let predicate = &self.target_predicate;
+        let is_player = self.target_match.is_player();
         self.target = self
             .target_match
             .find_nearest(&world, &area, |candidate| {
                 predicate.test(&world, Some(mob), candidate)
+                    && (!is_player || EntityPredicate::Rides(entity).test(candidate.get_entity()))
             })
             .as_ref()
             .map(Arc::downgrade);
