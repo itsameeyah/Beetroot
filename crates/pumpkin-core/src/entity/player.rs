@@ -3508,8 +3508,6 @@ impl Player {
     }
 
     pub fn process_inbound_packets(&self) {
-        const MAX_PACKETS_PER_TICK: usize = 64;
-
         // Both callers run this after the world's block-update flush. Acknowledge the previous
         // tick's predictions here so Java clients receive the authoritative block states before
         // resolving those predictions. Sending the ACK from the packet loop would make doors and
@@ -3519,11 +3517,9 @@ impl Player {
             self.send_block_change_ack(client);
         }
 
-        if self.inbound_packets.is_empty() {
-            return;
-        }
-
-        if matches!(self.client.as_ref(), ClientPlatform::SimulatedPlayer(_)) {
+        if self.inbound_packets.is_empty()
+            || matches!(self.client.as_ref(), ClientPlatform::SimulatedPlayer(_))
+        {
             return;
         }
         let Some(player_arc) = self.world().get_online_player_by_uuid(self.gameprofile.id) else {
@@ -3532,6 +3528,32 @@ impl Player {
         let Some(server_arc) = self.world().server.upgrade() else {
             return;
         };
+
+        self.drain_inbound_packets(&player_arc, &server_arc);
+    }
+
+    /// Like [`Self::process_inbound_packets`], reusing caller-supplied `player_arc` and
+    /// `server_arc` handles to skip per-player UUID lookup and weak server upgrade.
+    pub fn process_inbound_packets_with_context(
+        &self,
+        player_arc: &Arc<Self>,
+        server_arc: &Arc<Server>,
+    ) {
+        if let ClientPlatform::Java(client) = self.client.as_ref() {
+            self.send_block_change_ack(client);
+        }
+
+        if self.inbound_packets.is_empty()
+            || matches!(self.client.as_ref(), ClientPlatform::SimulatedPlayer(_))
+        {
+            return;
+        }
+
+        self.drain_inbound_packets(player_arc, server_arc);
+    }
+
+    fn drain_inbound_packets(&self, player_arc: &Arc<Self>, server_arc: &Arc<Server>) {
+        const MAX_PACKETS_PER_TICK: usize = 64;
 
         let mut count = 0;
 
@@ -3542,7 +3564,7 @@ impl Player {
 
             match self.client.as_ref() {
                 ClientPlatform::Java(client) => {
-                    if let Err(e) = client.handle_play_packet(&player_arc, &server_arc, &packet) {
+                    if let Err(e) = client.handle_play_packet(player_arc, server_arc, &packet) {
                         if e.is_kick() {
                             if let Some(kick_reason) = e.client_kick_reason() {
                                 client.try_kick(&TextComponent::text(kick_reason));
@@ -3571,7 +3593,7 @@ impl Player {
                             packet.id,
                             packet.payload.clone(),
                         );
-                        event = server_arc.plugin_manager.fire_blocking(&server_arc, event);
+                        event = server_arc.plugin_manager.fire_blocking(server_arc, event);
                         if !event.cancelled {
                             packet = RawPacket {
                                 id: event.packet_id,
@@ -3584,7 +3606,7 @@ impl Player {
                     };
                     if !cancelled
                         && let Err(err) =
-                            client.handle_play_packet(&player_arc, &server_arc, &packet)
+                            client.handle_play_packet(player_arc, server_arc, &packet)
                     {
                         tracing::error!("Failed to handle Bedrock play packet: {err}");
                     }
@@ -3847,11 +3869,12 @@ impl Player {
             match self.client.as_ref() {
                 ClientPlatform::Java(_) => {
                     let mut batch = batch;
-                    let cancelled = match world.server.upgrade() {
-                        Some(server) if server.plugin_manager.has_handlers::<ChunkSend>() => {
-                            ChunkSend::retain_blocking(&server, &world, &mut batch.chunks)
-                        }
-                        _ => Vec::new(),
+                    let cancelled = if server.plugin_manager.has_chunk_send_handlers()
+                        && let Some(server_arc) = world.server.upgrade()
+                    {
+                        ChunkSend::retain_blocking(&server_arc, &world, &mut batch.chunks)
+                    } else {
+                        Vec::new()
                     };
                     let encoded = crate::net::ChunkSender::encode_batch_shared(
                         &batch,

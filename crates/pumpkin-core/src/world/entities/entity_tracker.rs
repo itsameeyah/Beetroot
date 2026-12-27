@@ -429,6 +429,9 @@ impl TrackedEntity {
         if !pos_changed && !rot_changed {
             return;
         }
+        if pos_changed {
+            self.pos_dirty.store(true, Relaxed);
+        }
         let mut pending = self
             .pending_player_move
             .lock()
@@ -482,7 +485,32 @@ impl TrackedEntity {
             return None;
         }
         let has_bedrock = self.has_bedrock_watchers();
-        let mut raw_packets = Vec::with_capacity(3);
+        let mut raw_packets = Vec::with_capacity(4);
+
+        let entity = self.entity.get_entity();
+        if entity.synched_data.is_dirty() {
+            let version = CURRENT_MC_VERSION;
+            if let Some(buf) = entity.synched_data.pack_dirty_for_version(&version) {
+                let packet = CSetEntityMetadata::new(self.entity_id.into(), buf);
+                match JavaClient::encode_packet(&packet) {
+                    Ok(encoded) => {
+                        if let ClientPlatform::Java(client) = player.client.as_ref() {
+                            client.try_enqueue_packet_data(encoded.clone());
+                        }
+                        raw_packets.push(encoded);
+                    }
+                    Err(pumpkin_protocol::ser::WritingError::UnsupportedVersion(_)) => {}
+                    Err(err) => {
+                        tracing::error!(
+                            "Failed to serialize packet {}: {}",
+                            std::any::type_name::<CSetEntityMetadata>(),
+                            err
+                        );
+                    }
+                }
+            }
+            entity.synched_data.clear_dirty();
+        }
 
         if let Some((vel_bytes, velocity)) = extra_vel {
             raw_packets.push(vel_bytes);
@@ -1138,6 +1166,7 @@ impl TrackedEntity {
             return;
         }
         let mut lazy_state: Option<(Vector3<f64>, u32)> = None;
+        let mut seen_guard = Some(self.seen_by.read().unwrap_or_else(PoisonError::into_inner));
         for snap in snapshots {
             if snap.entity_id == self.entity_id {
                 continue;
@@ -1146,7 +1175,15 @@ impl TrackedEntity {
                 .watched
                 .is_within_distance(entity_chunk.x, entity_chunk.y)
             {
-                self.remove_player(snap.player);
+                if seen_guard
+                    .get_or_insert_with(|| {
+                        self.seen_by.read().unwrap_or_else(PoisonError::into_inner)
+                    })
+                    .contains_key(&snap.player.gameprofile.id)
+                {
+                    seen_guard = None;
+                    self.remove_player(snap.player);
+                }
                 continue;
             }
             let (entity_pos, effective_range) = *lazy_state.get_or_insert_with(|| {
@@ -1155,16 +1192,29 @@ impl TrackedEntity {
                     self.get_effective_range(),
                 )
             });
-            self.update_player_in_view(
-                snap.player,
-                snap.pos,
-                snap.view_distance,
-                entity_chunk,
-                entity_pos,
-                effective_range,
-                chunk_changed,
-                Some(snap.ready_chunks),
-            );
+            let dx = snap.pos.x - entity_pos.x;
+            let dz = snap.pos.z - entity_pos.z;
+            let dist_sq = dx.mul_add(dx, dz * dz);
+            let visible_range_blocks =
+                f64::from((effective_range as i32).min(snap.view_distance) * 16);
+            let range_sq = visible_range_blocks * visible_range_blocks;
+            let in_range = dist_sq <= range_sq && self.broadcast_to_player(snap.player);
+            let currently_seen = seen_guard
+                .get_or_insert_with(|| self.seen_by.read().unwrap_or_else(PoisonError::into_inner))
+                .contains_key(&snap.player.gameprofile.id);
+            if in_range
+                && currently_seen
+                && (!chunk_changed || snap.ready_chunks.contains(&entity_chunk))
+            {
+                continue;
+            }
+            if in_range && !currently_seen && snap.ready_chunks.contains(&entity_chunk) {
+                seen_guard = None;
+                self.add_pairing(snap.player);
+            } else if currently_seen {
+                seen_guard = None;
+                self.remove_player(snap.player);
+            }
         }
     }
 

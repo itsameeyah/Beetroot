@@ -215,22 +215,34 @@ impl Index {
         area: &BoundingBox,
         matches: impl Fn(&'static EntityType) -> bool,
     ) -> Vec<usize> {
-        let mut slots = self.candidates(area, matches);
-        slots.retain(|&slot| self.intersects(slot, area));
+        let mut slots = Vec::new();
+        self.collect_intersecting_slots(area, matches, &mut slots);
         slots
     }
 
-    /// Slots in registry order whose type passes `matches` and whose cells touch `area`.
-    fn candidates(
+    fn collect_intersecting_slots(
         &self,
         area: &BoundingBox,
         matches: impl Fn(&'static EntityType) -> bool,
-    ) -> Vec<usize> {
+        slots: &mut Vec<usize>,
+    ) {
+        self.collect_candidates(area, matches, slots);
+        slots.retain(|&slot| self.intersects(slot, area));
+    }
+
+    /// Collects slots in registry order whose type passes `matches` and whose cells touch `area`.
+    fn collect_candidates(
+        &self,
+        area: &BoundingBox,
+        matches: impl Fn(&'static EntityType) -> bool,
+        slots: &mut Vec<usize>,
+    ) {
+        slots.clear();
         let matches = |slot: &usize| matches(self.types[*slot]);
         let Some(range) = CellRange::of(area) else {
-            return (0..self.types.len()).filter(matches).collect();
+            slots.extend((0..self.types.len()).filter(matches));
+            return;
         };
-        let mut slots = Vec::new();
         let has_oversized = if self.oversized.is_empty() {
             false
         } else {
@@ -259,7 +271,6 @@ impl Index {
             slots.sort_unstable();
             slots.dedup();
         }
-        slots
     }
 }
 
@@ -327,16 +338,23 @@ impl PlayerIndex {
         area.intersects(&self.bounds[slot].load())
     }
 
-    fn candidates(&self, area: &BoundingBox) -> Vec<usize> {
+    fn collect_intersecting_slots(&self, area: &BoundingBox, slots: &mut Vec<usize>) {
+        self.collect_candidates(area, slots);
+        slots.retain(|&slot| self.intersects(slot, area));
+    }
+
+    fn collect_candidates(&self, area: &BoundingBox, slots: &mut Vec<usize>) {
+        slots.clear();
         let Some(range) = CellRange::of(area) else {
-            return (0..self.bounds.len()).collect();
+            slots.extend(0..self.bounds.len());
+            return;
         };
-        let mut slots = if self.oversized.is_empty() {
-            Vec::new()
+        let has_oversized = if self.oversized.is_empty() {
+            false
         } else {
-            self.oversized.clone()
+            slots.extend_from_slice(&self.oversized);
+            true
         };
-        let has_oversized = !slots.is_empty();
         let mut cell_hits = 0usize;
         if range.count() <= self.cells.len() as u64 {
             for cell in range.cells() {
@@ -358,7 +376,6 @@ impl PlayerIndex {
             slots.sort_unstable();
             slots.dedup();
         }
-        slots
     }
 }
 
@@ -374,6 +391,60 @@ impl Drop for PendingUuidGuard<'_> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&self.uuid);
+    }
+}
+
+std::thread_local! {
+    static ENTITY_SLOTS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    static PLAYER_SLOTS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct SlotGuard {
+    key: &'static std::thread::LocalKey<std::cell::RefCell<Vec<usize>>>,
+    buf: Vec<usize>,
+}
+
+impl SlotGuard {
+    fn take(key: &'static std::thread::LocalKey<std::cell::RefCell<Vec<usize>>>) -> Self {
+        let buf = key.with(|cell| {
+            cell.try_borrow_mut().map_or_else(
+                |_| Vec::new(),
+                |mut slot| {
+                    let mut taken = std::mem::take(&mut *slot);
+                    taken.clear();
+                    taken
+                },
+            )
+        });
+        Self { key, buf }
+    }
+}
+
+impl std::ops::Deref for SlotGuard {
+    type Target = Vec<usize>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.buf
+    }
+}
+
+impl std::ops::DerefMut for SlotGuard {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.buf
+    }
+}
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        let mut buf = std::mem::take(&mut self.buf);
+        buf.clear();
+        self.key.with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut()
+                && buf.capacity() > slot.capacity()
+            {
+                *slot = buf;
+            }
+        });
     }
 }
 
@@ -494,14 +565,100 @@ impl EntityIndex {
         slots.into_iter().map(move |slot| registry[slot].clone())
     }
 
+    fn intersecting_entities(
+        &self,
+        registry: &Arc<Registry>,
+        area: &BoundingBox,
+        slots_out: &mut Vec<usize>,
+    ) -> Vec<Arc<dyn EntityBase>> {
+        self.with_index(registry, |index| {
+            index.collect_intersecting_slots(area, |_| true, slots_out);
+            if index.parts.is_empty() {
+                Vec::new()
+            } else {
+                index
+                    .parts
+                    .iter()
+                    .filter_map(Weak::upgrade)
+                    .filter(|part| part.get_entity().bounding_box.load().intersects(area))
+                    .collect()
+            }
+        })
+    }
+
+    fn intersecting_players(
+        &self,
+        registry: &Arc<PlayerRegistry>,
+        area: &BoundingBox,
+        slots_out: &mut Vec<usize>,
+    ) {
+        self.with_players(registry, |index| {
+            index.collect_intersecting_slots(area, slots_out);
+        });
+    }
+
+    /// Visits non-player entities (and multipart sub-entities) whose bounds intersect `area`, in
+    /// registry order, without cloning their `Arc`s.
+    pub fn visit_entities_in_box(
+        &self,
+        registry: &Arc<Registry>,
+        area: &BoundingBox,
+        mut f: impl FnMut(&Arc<dyn EntityBase>),
+    ) {
+        let mut slots = SlotGuard::take(&ENTITY_SLOTS);
+        let parts = self.intersecting_entities(registry, area, &mut slots);
+        for &slot in slots.iter() {
+            if let Some(entity) = registry.get(slot) {
+                f(entity);
+            }
+        }
+        drop(slots);
+        for part in &parts {
+            f(part);
+        }
+    }
+
+    /// Visits players whose bounds intersect `area`, in registry order, without cloning their
+    /// `Arc`s.
+    pub fn visit_players_in_box(
+        &self,
+        registry: &Arc<PlayerRegistry>,
+        area: &BoundingBox,
+        mut f: impl FnMut(&Arc<Player>),
+    ) {
+        let mut slots = SlotGuard::take(&PLAYER_SLOTS);
+        self.intersecting_players(registry, area, &mut slots);
+        for &slot in slots.iter() {
+            if let Some(player) = registry.get(slot) {
+                f(player);
+            }
+        }
+    }
+
+    /// Runs `f` with the intersecting non-player entity slots, multipart sub-entities, and player
+    /// slots after releasing all index locks.
+    pub(crate) fn with_intersecting_all<R>(
+        &self,
+        entities: &Arc<Registry>,
+        players: &Arc<PlayerRegistry>,
+        area: &BoundingBox,
+        f: impl FnOnce(&mut Vec<usize>, Vec<Arc<dyn EntityBase>>, &mut Vec<usize>) -> R,
+    ) -> R {
+        let mut entity_slots = SlotGuard::take(&ENTITY_SLOTS);
+        let mut player_slots = SlotGuard::take(&PLAYER_SLOTS);
+        let parts = self.intersecting_entities(entities, area, &mut entity_slots);
+        self.intersecting_players(players, area, &mut player_slots);
+        f(&mut entity_slots, parts, &mut player_slots)
+    }
+
     pub fn query_players(
         &self,
         registry: Arc<PlayerRegistry>,
         area: BoundingBox,
     ) -> impl Iterator<Item = Arc<Player>> + use<> {
         let slots = self.with_players(&registry, |index| {
-            let mut slots = index.candidates(&area);
-            slots.retain(|&slot| index.intersects(slot, &area));
+            let mut slots = Vec::new();
+            index.collect_intersecting_slots(&area, &mut slots);
             slots
         });
         slots.into_iter().map(move |slot| registry[slot].clone())

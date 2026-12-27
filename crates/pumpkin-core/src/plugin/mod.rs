@@ -583,8 +583,12 @@ pub struct PluginManager {
     id: u64,
     /// Lock-free mirror of whether any `PacketSentEvent` handler is registered.
     has_packet_sent_handlers: Arc<AtomicBool>,
-    /// Serializes updates to `has_packet_sent_handlers` after `handlers` RCU commits.
+    /// Serializes updates to handler presence flags after `handlers` RCU commits.
     packet_sent_sync: SyncMutex<()>,
+    /// Lock-free mirror of whether any `PlayerMoveEvent` handler is registered.
+    has_player_move_handlers: Arc<AtomicBool>,
+    /// Lock-free mirror of whether any `ChunkSend` handler is registered.
+    has_chunk_send_handlers: Arc<AtomicBool>,
 }
 
 /// Represents a successfully loaded plugin
@@ -670,6 +674,8 @@ impl PluginManager {
             id: NEXT_MANAGER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             has_packet_sent_handlers: Arc::new(AtomicBool::new(false)),
             packet_sent_sync: SyncMutex::new(()),
+            has_player_move_handlers: Arc::new(AtomicBool::new(false)),
+            has_chunk_send_handlers: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -680,20 +686,43 @@ impl PluginManager {
         Arc::clone(&self.has_packet_sent_handlers)
     }
 
-    /// Synchronizes `has_packet_sent_handlers` with the latest committed `handlers` map.
+    /// Returns whether any `PlayerMoveEvent` handler is currently registered.
+    #[must_use]
+    pub fn has_player_move_handlers(&self) -> bool {
+        self.has_player_move_handlers
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Returns whether any `ChunkSend` handler is currently registered.
+    #[must_use]
+    pub fn has_chunk_send_handlers(&self) -> bool {
+        self.has_chunk_send_handlers
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Synchronizes lock-free handler presence flags with the latest committed `handlers` map.
     /// Must be called strictly after an `rcu` commit on `self.handlers`.
     fn sync_packet_sent_handlers(&self) {
         let _guard = self
             .packet_sent_sync
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let has = self
-            .handlers
-            .load()
+        let handlers = self.handlers.load();
+        let has_packet_sent = handlers
             .get(crate::plugin::server::packet::PacketSentEvent::get_name_static())
-            .is_some_and(|handlers| !handlers.is_empty());
+            .is_some_and(|list| !list.is_empty());
+        let has_player_move = handlers
+            .get(crate::plugin::player::player_move::PlayerMoveEvent::get_name_static())
+            .is_some_and(|list| !list.is_empty());
+        let has_chunk_send = handlers
+            .get(crate::plugin::api::events::world::chunk_send::ChunkSend::get_name_static())
+            .is_some_and(|list| !list.is_empty());
         self.has_packet_sent_handlers
-            .store(has, std::sync::atomic::Ordering::Release);
+            .store(has_packet_sent, std::sync::atomic::Ordering::Release);
+        self.has_player_move_handlers
+            .store(has_player_move, std::sync::atomic::Ordering::Release);
+        self.has_chunk_send_handlers
+            .store(has_chunk_send, std::sync::atomic::Ordering::Release);
     }
 
     /// Add a new plugin loader implementation
@@ -2435,7 +2464,11 @@ impl PluginManager {
             Arc::new(new_handlers)
         });
         if registered
-            && event_type == crate::plugin::server::packet::PacketSentEvent::get_name_static()
+            && (event_type == crate::plugin::server::packet::PacketSentEvent::get_name_static()
+                || event_type
+                    == crate::plugin::player::player_move::PlayerMoveEvent::get_name_static()
+                || event_type
+                    == crate::plugin::api::events::world::chunk_send::ChunkSend::get_name_static())
         {
             self.sync_packet_sent_handlers();
         }

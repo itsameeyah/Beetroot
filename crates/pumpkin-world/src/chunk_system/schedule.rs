@@ -189,7 +189,7 @@ impl GenerationSchedule {
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&n| n >= 1)
-            .unwrap_or_else(|| (cpus * 5 / 8).clamp(2, 24));
+            .unwrap_or_else(|| (cpus / 2).clamp(2, 24));
         let max_in_flight = (gen_threads * 2) as u16;
 
         let (send_chunk, recv_chunk) = crossbeam::channel::unbounded();

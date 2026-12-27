@@ -60,6 +60,29 @@ impl World {
             .collect()
     }
 
+    /// Visits all entities (non-player entities, multipart sub-entities, then players) whose
+    /// bounds intersect `aabb`, matching [`Self::get_all_at_box`] order without cloning `Arc`s.
+    pub fn for_each_entity_at_box(
+        &self,
+        aabb: &BoundingBox,
+        mut f: impl FnMut(&dyn EntityBase),
+    ) {
+        let entities = self.entities.load();
+        self.entity_index
+            .visit_entities_in_box(&entities, aabb, |entity| {
+                entity_islands::check_reached(entity.get_entity().entity_id);
+                f(entity.as_ref());
+            });
+        drop(entities);
+
+        let players = self.players.load();
+        self.entity_index
+            .visit_players_in_box(&players, aabb, |player| {
+                entity_islands::check_reached(player.entity_id());
+                f(player.as_ref());
+            });
+    }
+
     // Gets all non Player entities at a Box
     pub fn get_entities_at_box(&self, aabb: &BoundingBox) -> Vec<Arc<dyn EntityBase>> {
         self.entity_index

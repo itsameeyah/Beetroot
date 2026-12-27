@@ -2478,6 +2478,84 @@ impl LivingEntity {
         }
     }
 
+    fn push_entities_no_mob(
+        &self,
+        dyn_self: &dyn EntityBase,
+        world: &crate::world::World,
+        entity_bb: &BoundingBox,
+        has_teams: bool,
+    ) {
+        let mut own_team: Option<Option<crate::world::scoreboard::Team>> = None;
+        let entities = world.entities.load();
+        let players = world.players.load();
+        world.entity_index.with_intersecting_all(
+            &entities,
+            &players,
+            entity_bb,
+            |entity_slots, mut parts, player_slots| {
+                let mut keep = |entity: &dyn EntityBase| {
+                    let entity_ref = entity.get_entity();
+                    crate::world::entity_islands::check_reached(entity_ref.entity_id);
+                    if entity_ref.entity_id == self.entity.entity_id
+                        || entity.is_spectator()
+                        || !entity.is_pushable()
+                    {
+                        return false;
+                    }
+                    if !has_teams {
+                        return true;
+                    }
+                    let own = own_team.get_or_insert_with(|| dyn_self.get_team());
+                    is_allowed_by_team_rules(own.as_ref(), entity.get_team().as_ref())
+                };
+
+                entity_slots
+                    .retain(|&slot| entities.get(slot).is_some_and(|e| keep(e.as_ref())));
+                parts.retain(|part| keep(part.as_ref()));
+                player_slots
+                    .retain(|&slot| players.get(slot).is_some_and(|p| keep(p.as_ref())));
+
+                let pushable_len = entity_slots.len() + parts.len() + player_slots.len();
+                if pushable_len == 0 {
+                    return;
+                }
+
+                // Entity cramming check
+                let max_cramming = match world.get_game_rule(&GameRule::MaxEntityCramming) {
+                    GameRuleValue::Int(value) => value,
+                    GameRuleValue::Bool(_) => 0,
+                };
+                if max_cramming > 0
+                    && pushable_len as i64 > max_cramming - 1
+                    && rand::random::<u32>().is_multiple_of(4)
+                {
+                    let count = entity_slots
+                        .iter()
+                        .filter(|&&slot| entities.get(slot).is_some_and(|e| !e.is_passenger()))
+                        .count()
+                        + parts.iter().filter(|part| !part.is_passenger()).count()
+                        + player_slots
+                            .iter()
+                            .filter(|&&slot| players.get(slot).is_some_and(|p| !p.is_passenger()))
+                            .count();
+                    if count as i64 > max_cramming - 1 {
+                        dyn_self.damage(dyn_self, 6.0, DamageType::CRAMMING);
+                    }
+                }
+
+                for entity in entity_slots.iter().filter_map(|&slot| entities.get(slot)) {
+                    entity.push(dyn_self);
+                }
+                for part in parts {
+                    part.push(dyn_self);
+                }
+                for player in player_slots.iter().filter_map(|&slot| players.get(slot)) {
+                    player.push(dyn_self);
+                }
+            },
+        );
+    }
+
     pub(crate) fn push_entities(&self, dyn_self: &dyn EntityBase) {
         if dyn_self.get_mob().is_some_and(|mob| !mob.pushes_entities()) {
             return;
@@ -2486,6 +2564,14 @@ impl LivingEntity {
         let world = self.entity.world.load();
         let entity_bb = self.entity.bounding_box.load();
         let has_teams = world.scoreboard_has_teams();
+
+        // Players never invoke `mob.do_push(&Arc<dyn EntityBase>)`, so query and push via
+        // borrowed slot indices with zero `Arc::clone` / `Arc::drop` traffic.
+        if dyn_self.get_mob().is_none() {
+            self.push_entities_no_mob(dyn_self, &world, &entity_bb, has_teams);
+            return;
+        }
+
         let mut own_team: Option<Option<crate::world::scoreboard::Team>> = None;
 
         let pushable: Vec<Arc<dyn EntityBase>> = world

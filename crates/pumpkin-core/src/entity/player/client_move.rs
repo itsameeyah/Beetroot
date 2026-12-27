@@ -244,7 +244,7 @@ impl Player {
 
         if let Some(pos) = target
             && pos != last_pos
-            && server.plugin_manager.has_handlers::<PlayerMoveEvent>()
+            && server.plugin_manager.has_player_move_handlers()
         {
             let Some(player) = self.world().get_player_by_uuid(self.gameprofile.id) else {
                 return ClientMoveOutcome::Ignored;
@@ -352,8 +352,25 @@ impl Player {
             self.living_entity.try_reset_current_impulse_context();
         }
 
-        if pos_changed && let Some(player) = self.world().get_player_by_uuid(self.gameprofile.id) {
-            chunker::update_position(&player);
+        if pos_changed && !matches!(self.client.as_ref(), ClientPlatform::SimulatedPlayer(_)) {
+            let fallback = std::num::NonZero::new(2).unwrap_or(std::num::NonZero::<u8>::MIN);
+            let max_vd = match self.client.as_ref() {
+                ClientPlatform::Java(_) => server.advanced_config.networking.java.view_distance,
+                ClientPlatform::Bedrock(_) => {
+                    server.advanced_config.networking.bedrock.view_distance
+                }
+                ClientPlatform::SimulatedPlayer(_) => fallback,
+            };
+            let view_distance = self.config.load().view_distance.clamp(fallback, max_vd);
+            let expected_section = pumpkin_world::cylindrical_chunk_iterator::Cylindrical::new(
+                entity.chunk_pos.load(),
+                view_distance,
+            );
+            if self.watched_section.load() != expected_section
+                && let Some(player) = self.world().get_player_by_uuid(self.gameprofile.id)
+            {
+                chunker::update_position(&player);
+            }
         }
         if delta.length_squared() > 1.0E-5 {
             self.update_last_action_time();

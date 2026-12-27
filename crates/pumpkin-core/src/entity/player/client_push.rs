@@ -114,19 +114,43 @@ impl Player {
         self.flush_bedrock_push_residual();
     }
 
-    /// Like [`Self::send_velocity_changes`], but returns normal watcher velocity updates
-    /// so `EntityTracker` can batch them with player movement packets per viewer.
+    /// Like [`Self::send_velocity_changes`], but returns normal and hurt/knockback watcher
+    /// velocity updates so `EntityTracker` can batch them with player movement packets per viewer.
     ///
-    /// Hurt/knockback (`sync_velocity`) updates and Bedrock self-push motions are still
-    /// dispatched immediately.
+    /// Own-client velocity notifications (`sync_velocity`) and Bedrock self-push motions are
+    /// still dispatched immediately.
     pub fn send_velocity_changes_for_tick(&self) -> Option<PendingPlayerVelocity> {
         let entity = self.get_entity();
         if entity.sync_velocity.swap(false, Ordering::SeqCst) {
             // The server velocity already holds the pushes
             entity.push_impulse.store(Vector3::default());
             entity.velocity_dirty.store(false, Ordering::SeqCst);
-            self.send_hurt_velocity();
-            return None;
+            let Some(velocity) = self.fire_velocity_event(entity.velocity.load()) else {
+                // Cancelled -> back to the motion the client has, watchers get that instead
+                entity.velocity.store(entity.movement.load());
+                entity.velocity_dirty.store(true, Ordering::SeqCst);
+                return None;
+            };
+            entity.velocity.store(velocity);
+            self.send_own_velocity(velocity);
+            entity.last_sent_velocity.store(velocity);
+            let packet = CEntityVelocity::new(entity.entity_id.into(), velocity);
+            return match JavaClient::encode_packet(&packet) {
+                Ok(java_packet) => Some(PendingPlayerVelocity {
+                    entity_id: entity.entity_id,
+                    java_packet,
+                    velocity,
+                }),
+                Err(pumpkin_protocol::ser::WritingError::UnsupportedVersion(_)) => None,
+                Err(err) => {
+                    tracing::error!(
+                        "Failed to serialize player velocity packet for entity {}: {}",
+                        entity.entity_id,
+                        err
+                    );
+                    None
+                }
+            };
         }
         let mut pending = None;
         if entity.velocity_dirty.swap(false, Ordering::SeqCst)

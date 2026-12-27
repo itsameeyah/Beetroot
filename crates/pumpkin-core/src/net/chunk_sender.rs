@@ -596,40 +596,74 @@ impl ChunkSender {
         cache: &dashmap::DashMap<Vector2<i32>, EncodedChunk>,
     ) -> Vec<EncodedChunk> {
         static CACHE_INSERTS_SINCE_SWEEP: AtomicUsize = AtomicUsize::new(0);
-        batch
-            .chunks
-            .par_iter()
-            .filter_map(|candidate| {
-                let pos = candidate.position;
-                if let Some(cached) = cache.get(&pos)
-                    && cached.is_fresh_for(candidate)
-                {
-                    return Some(cached.value().clone());
-                }
 
-                let chunk = &candidate.chunk;
-                let mut chunk_buf = Vec::with_capacity(32 * 1024);
-                let biomes = CachedChunkBiomeResolver::new(
-                    chunk,
-                    &batch.loaded_chunks,
-                    batch.biome_zoom_seed,
-                )
-                .fill_sections();
-                let packet = CChunkData::new(chunk, &biomes, batch.has_skylight);
-                JavaClient::write_packet(&packet, &mut chunk_buf).ok()?;
+        let mut output = Vec::with_capacity(batch.chunks.len());
+        let mut misses = Vec::new();
 
-                let encoded = EncodedChunk::new(pos, Bytes::from(chunk_buf), chunk);
-                cache.insert(pos, encoded.clone());
-                if cache.len() > ENCODED_CHUNK_CACHE_EVICT_THRESHOLD
-                    && CACHE_INSERTS_SINCE_SWEEP
-                        .fetch_add(1, Ordering::Relaxed)
-                        .is_multiple_of(ENCODED_CHUNK_CACHE_EVICT_STRIDE)
-                {
-                    cache.retain(|_, entry| entry.chunk_ref.strong_count() > 0);
+        for (idx, candidate) in batch.chunks.iter().enumerate() {
+            if let Some(cached) = cache.get(&candidate.position)
+                && cached.is_fresh_for(candidate)
+            {
+                output.push(cached.value().clone());
+            } else {
+                misses.push(idx);
+            }
+        }
+
+        if misses.is_empty() {
+            return output;
+        }
+
+        let encode_candidate = |candidate: &PreparedChunk| -> Option<EncodedChunk> {
+            let pos = candidate.position;
+            let chunk = &candidate.chunk;
+            let mut chunk_buf = Vec::with_capacity(32 * 1024);
+            let biomes = CachedChunkBiomeResolver::new(
+                chunk,
+                &batch.loaded_chunks,
+                batch.biome_zoom_seed,
+            )
+            .fill_sections();
+            let packet = CChunkData::new(chunk, &biomes, batch.has_skylight);
+            JavaClient::write_packet(&packet, &mut chunk_buf).ok()?;
+
+            let encoded = EncodedChunk::new(pos, Bytes::from(chunk_buf), chunk);
+            cache.insert(pos, encoded.clone());
+            if cache.len() > ENCODED_CHUNK_CACHE_EVICT_THRESHOLD
+                && CACHE_INSERTS_SINCE_SWEEP
+                    .fetch_add(1, Ordering::Relaxed)
+                    .is_multiple_of(ENCODED_CHUNK_CACHE_EVICT_STRIDE)
+            {
+                cache.retain(|_, entry| entry.chunk_ref.strong_count() > 0);
+            }
+            Some(encoded)
+        };
+
+        let encoded_misses: Vec<Option<EncodedChunk>> = if misses.len() < 4 {
+            misses
+                .iter()
+                .map(|&idx| encode_candidate(&batch.chunks[idx]))
+                .collect()
+        } else {
+            misses
+                .par_iter()
+                .map(|&idx| encode_candidate(&batch.chunks[idx]))
+                .collect()
+        };
+
+        let mut merged = Vec::with_capacity(output.len() + misses.len());
+        let mut hits = output.into_iter();
+        let mut miss_iter = misses.into_iter().zip(encoded_misses).peekable();
+        for idx in 0..batch.chunks.len() {
+            if miss_iter.peek().is_some_and(|(miss_idx, _)| *miss_idx == idx) {
+                if let Some((_, Some(encoded))) = miss_iter.next() {
+                    merged.push(encoded);
                 }
-                Some(encoded)
-            })
-            .collect()
+            } else if let Some(hit) = hits.next() {
+                merged.push(hit);
+            }
+        }
+        merged
     }
 
     /// Chunks `encode_batch` dropped stay pending, retried a bounded number of times.

@@ -1685,10 +1685,10 @@ impl World {
         // tick advances time and runs scheduled ticks, and so before any player ticks.
         let t_packets = std::time::Instant::now();
         self.players.load().par_iter().for_each(|player| {
-            player.process_inbound_packets();
+            player.process_inbound_packets_with_context(player, server);
         });
         for player in self.players_in_credits.load().iter() {
-            player.process_inbound_packets();
+            player.process_inbound_packets_with_context(player, server);
         }
         let packet_elapsed = t_packets.elapsed();
         // Vanilla `ServerLevel.tick` is handling the tick from its start through `runBlockEvents`.
