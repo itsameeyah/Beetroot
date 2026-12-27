@@ -52,6 +52,8 @@ pub struct BeetrootConfig {
     pub dynamic_activation: DynamicActivationConfig,
     /// Entity ticking scheduler settings.
     pub entity_tick: EntityTickConfig,
+    /// World ticking and scheduling settings.
+    pub world: BeetrootWorldConfig,
     /// Natural mob spawning settings and per-category caps.
     pub spawning: BeetrootSpawningConfig,
 }
@@ -104,6 +106,36 @@ impl Default for EntityTickConfig {
         Self {
             fast_parallel_regions: true,
             max_entity_collisions: 8,
+        }
+    }
+}
+
+/// World ticking and scheduling settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BeetrootWorldConfig {
+    /// Maximum number of scheduled block or fluid ticks executed per world tick
+    /// (applied separately to blocks and fluids). `0` uses the vanilla cap of
+    /// `65_536`.
+    pub max_scheduled_ticks_per_tick: usize,
+}
+
+impl Default for BeetrootWorldConfig {
+    fn default() -> Self {
+        Self {
+            max_scheduled_ticks_per_tick: 2048,
+        }
+    }
+}
+
+impl BeetrootWorldConfig {
+    /// Returns the effective per-tick cap for scheduled block or fluid ticks,
+    /// clamping to vanilla's `65_536` maximum (and treating `0` as `65_536`).
+    #[must_use]
+    pub const fn effective_max_scheduled_ticks(&self) -> usize {
+        if self.max_scheduled_ticks_per_tick == 0 || self.max_scheduled_ticks_per_tick > 65_536 {
+            65_536
+        } else {
+            self.max_scheduled_ticks_per_tick
         }
     }
 }
@@ -610,6 +642,17 @@ impl BeetrootConfig {
             self.entity_tick.max_entity_collisions
         );
 
+        out.push_str("world:\n");
+        out.push_str(
+            "  # Maximum scheduled block or fluid ticks executed per tick (applied separately;\n",
+        );
+        out.push_str("  # 0 uses vanilla 65536).\n");
+        let _ = writeln!(
+            out,
+            "  max-scheduled-ticks-per-tick: {}\n",
+            self.world.max_scheduled_ticks_per_tick
+        );
+
         out.push_str("spawning:\n");
         out.push_str("  # Evaluate natural mob spawn caps per player instead of globally.\n");
         let _ = writeln!(
@@ -852,6 +895,7 @@ fn apply_setting(
             apply_dynamic_activation(&mut cfg.dynamic_activation, key, value, line_no)
         }
         ["entity-tick"] => apply_entity_tick(&mut cfg.entity_tick, key, value, line_no),
+        ["world"] => apply_world(&mut cfg.world, key, value, line_no),
         ["spawning"] => apply_spawning(&mut cfg.spawning, key, value, line_no),
         ["spawning", "mob-caps"] => apply_mob_cap(&mut cfg.spawning.mob_caps, key, value, line_no),
         _ => Ok(()),
@@ -963,6 +1007,19 @@ fn apply_entity_tick(
             cfg.max_entity_collisions = parse_int(value, &full_key, line_no)?;
         }
         _ => {}
+    }
+    Ok(())
+}
+
+fn apply_world(
+    cfg: &mut BeetrootWorldConfig,
+    key: &str,
+    value: &str,
+    line_no: usize,
+) -> Result<(), String> {
+    let full_key = format!("world.{key}");
+    if key == "max-scheduled-ticks-per-tick" {
+        cfg.max_scheduled_ticks_per_tick = parse_int(value, &full_key, line_no)?;
     }
     Ok(())
 }
@@ -1117,6 +1174,9 @@ entity-tick:
   fast_parallel_regions: false
   max_entity_collisions: 4
 
+world:
+  max_scheduled_ticks_per_tick: 4096
+
 spawning:
   per-player-mob-spawns: false
   ticks_per_monster_spawns: 4
@@ -1172,6 +1232,8 @@ spawning:
         assert!(!cfg.entity_tick.fast_parallel_regions);
         assert_eq!(default.entity_tick.max_entity_collisions, 8);
         assert_eq!(cfg.entity_tick.max_entity_collisions, 4);
+        assert_eq!(default.world.max_scheduled_ticks_per_tick, 2048);
+        assert_eq!(cfg.world.max_scheduled_ticks_per_tick, 4096);
         assert_eq!(default.networking.max_pending_movement_kb, 512);
         assert_eq!(default.networking.max_pending_chunk_kb, 1024);
         assert_eq!(default.networking.max_chunk_send_mb_per_sec, 25);
@@ -1215,6 +1277,10 @@ spawning:
         let err = parse_yaml("entity-activation-range:\n  monsters: bad\n").unwrap_err();
         assert!(err.contains("line 2"), "{err}");
         assert!(err.contains("entity-activation-range.monsters"), "{err}");
+
+        let err = parse_yaml("world:\n  max-scheduled-ticks-per-tick: nope\n").unwrap_err();
+        assert!(err.contains("line 2"), "{err}");
+        assert!(err.contains("world.max-scheduled-ticks-per-tick"), "{err}");
     }
 
     #[test]
@@ -1263,6 +1329,28 @@ spawning:
             cfg.entity_activation_range.range_for_category("unknown"),
             16
         );
+        assert_eq!(cfg.world.effective_max_scheduled_ticks(), 2048);
+        assert_eq!(
+            super::BeetrootWorldConfig {
+                max_scheduled_ticks_per_tick: 0
+            }
+            .effective_max_scheduled_ticks(),
+            65_536
+        );
+        assert_eq!(
+            super::BeetrootWorldConfig {
+                max_scheduled_ticks_per_tick: 100_000
+            }
+            .effective_max_scheduled_ticks(),
+            65_536
+        );
+        assert_eq!(
+            super::BeetrootWorldConfig {
+                max_scheduled_ticks_per_tick: 1024
+            }
+            .effective_max_scheduled_ticks(),
+            1024
+        );
     }
 
     #[test]
@@ -1306,6 +1394,9 @@ spawning:
             entity_tick: super::EntityTickConfig {
                 fast_parallel_regions: false,
                 max_entity_collisions: 16,
+            },
+            world: super::BeetrootWorldConfig {
+                max_scheduled_ticks_per_tick: 1024,
             },
             spawning: super::BeetrootSpawningConfig {
                 ticks_per_monster_spawns: 5,

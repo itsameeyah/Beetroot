@@ -20,7 +20,7 @@ use std::collections::BinaryHeap;
 use std::mem::swap;
 use std::sync::Arc;
 use std::sync::atomic::{
-    AtomicUsize,
+    AtomicU32, AtomicUsize,
     Ordering::{AcqRel, Relaxed},
 };
 use std::thread;
@@ -56,6 +56,18 @@ const MAX_IN_FLIGHT_IO: u16 = 64;
 /// Prevents loading tens of thousands of `ProtoChunk::Empty` entries into RAM ahead of worldgen,
 /// while still allowing full-speed IO when chunks on disk are `Full` (which bypass `queue`).
 const IO_BACKPRESSURE_GEN_QUEUE_LIMIT: usize = 1024;
+
+#[cfg(target_os = "linux")]
+fn lower_thread_priority(nice: i32) {
+    // SAFETY: `setpriority(PRIO_PROCESS, 0, nice)` is a standard Linux syscall
+    // that raises the calling thread's nice value without requiring privileges.
+    unsafe {
+        let _ = libc::setpriority(libc::PRIO_PROCESS, 0, nice);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+const fn lower_thread_priority(_nice: i32) {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct TaskPriority {
@@ -148,6 +160,7 @@ pub struct GenerationSchedule {
     running_task_count: u16,
     running_gen_count: u16,
     max_in_flight: u16,
+    tick_pressure_ms: Arc<AtomicU32>,
     queue_dirty: bool,
     io_queue_dirty: bool,
     last_io_sort: Instant,
@@ -167,6 +180,43 @@ pub struct GenerationSchedule {
 }
 
 impl GenerationSchedule {
+    fn effective_gen_limit(&self) -> u16 {
+        let pressure = self.tick_pressure_ms.load(Relaxed);
+        if pressure < 28 {
+            self.max_in_flight
+        } else if pressure < 36 {
+            (self.max_in_flight / 2).max(4)
+        } else if pressure < 42 {
+            (self.max_in_flight / 4).max(2)
+        } else {
+            1
+        }
+    }
+
+    fn effective_io_limit(&self) -> u16 {
+        let pressure = self.tick_pressure_ms.load(Relaxed);
+        if pressure < 36 {
+            MAX_IN_FLIGHT_IO
+        } else if pressure < 42 {
+            (MAX_IN_FLIGHT_IO / 2).max(8)
+        } else {
+            (MAX_IN_FLIGHT_IO / 4).max(4)
+        }
+    }
+
+    fn dispatch_at_capacity(&self) -> bool {
+        let gen_limit = self.effective_gen_limit();
+        let io_limit = self.effective_io_limit();
+        (self.running_gen_count >= gen_limit || self.queue.is_empty())
+            && (self.running_task_count - self.running_gen_count >= io_limit
+                || self.io_queue.is_empty()
+                || (self.running_gen_count >= gen_limit
+                    && self.queue.len() >= IO_BACKPRESSURE_GEN_QUEUE_LIMIT
+                    && self.queue.peek().is_some_and(|gen_top| {
+                        self.io_queue.peek().is_none_or(|io_top| io_top <= gen_top)
+                    })))
+    }
+
     fn publish_chunk(&self, pos: ChunkPos, chunk: SyncChunk) -> Option<SyncChunk> {
         let previous = self.public_chunk_map.insert(pos, chunk);
         if previous.is_none() {
@@ -185,6 +235,7 @@ impl GenerationSchedule {
         removed
     }
 
+    #[expect(clippy::too_many_lines)]
     pub fn create(
         io_read_thread_count: usize,
         level: Arc<Level>,
@@ -210,14 +261,16 @@ impl GenerationSchedule {
 
         let io_lock = level.io_lock.clone();
 
+        let (io_send_chunk, io_recv_chunk) = crossbeam::channel::unbounded();
         for _ in 0..io_read_thread_count {
             level.chunk_system_tasks.spawn(io_read_work(
                 recv_read_io.clone(),
-                send_chunk.clone(),
+                io_send_chunk.clone(),
                 level.clone(),
                 io_lock.clone(),
             ));
         }
+        drop(io_send_chunk);
 
         level.chunk_system_tasks.spawn(io_write_work(
             recv_write_io,
@@ -233,6 +286,7 @@ impl GenerationSchedule {
             rayon::ThreadPoolBuilder::new()
                 .num_threads(gen_threads)
                 .thread_name(|i| format!("ChunkGen-{i}"))
+                .start_handler(|_| lower_thread_priority(10))
                 .exit_handler(move |_| {
                     if remaining.fetch_sub(1, AcqRel) == 1 {
                         stopped.cancel();
@@ -242,11 +296,42 @@ impl GenerationSchedule {
                 .expect("Failed to build Chunk Generation ThreadPool"),
         );
 
+        let io_send_out = send_chunk.clone();
+        let io_level = level.clone();
+        let io_gen_pool = generation_pool.clone();
+        match thread::Builder::new()
+            .name("IO-BoundsPrecompute".to_string())
+            .spawn(move || {
+                lower_thread_priority(10);
+                while let Ok((pos, data)) = io_recv_chunk.recv() {
+                    if !io_level.shut_down_chunk_system.load(Relaxed)
+                        && matches!(&data, RecvChunk::IO(Chunk::Level(_)))
+                    {
+                        let send_out = io_send_out.clone();
+                        let level_ref = io_level.clone();
+                        io_gen_pool.spawn(move || {
+                            if let RecvChunk::IO(Chunk::Level(chunk)) = &data {
+                                level_ref.precompute_structure_spawn_bounds(chunk);
+                            }
+                            let _ = send_out.send((pos, data));
+                        });
+                    } else {
+                        let _ = io_send_out.send((pos, data));
+                    }
+                }
+            }) {
+            Ok(io_handle) => thread_tracker.push(io_handle),
+            Err(err) => {
+                error!("Failed to spawn IO-BoundsPrecompute thread: {err}");
+            }
+        }
+
         let level_sched = level;
         let lighting_config = level_sched.lighting_config;
         let handle = thread::Builder::new()
             .name("Schedule".to_string())
             .spawn(move || {
+                lower_thread_priority(5);
                 let scheduler = Self {
                     queue: BinaryHeap::new(),
                     io_queue: BinaryHeap::new(),
@@ -267,6 +352,7 @@ impl GenerationSchedule {
                     running_task_count: 0,
                     running_gen_count: 0,
                     max_in_flight,
+                    tick_pressure_ms: level_sched.tick_pressure_ms.clone(),
                     queue_dirty: false,
                     io_queue_dirty: false,
                     last_io_sort: Instant::now(),
@@ -2024,12 +2110,14 @@ impl GenerationSchedule {
                     self.check_waiting_tasks();
                 }
 
+                let gen_limit = self.effective_gen_limit();
+                let io_limit = self.effective_io_limit();
                 let running_io_count = self.running_task_count - self.running_gen_count;
                 let can_dispatch_gen =
-                    self.running_gen_count < self.max_in_flight && !self.queue.is_empty();
-                let can_dispatch_io = running_io_count < MAX_IN_FLIGHT_IO
+                    self.running_gen_count < gen_limit && !self.queue.is_empty();
+                let can_dispatch_io = running_io_count < io_limit
                     && !self.io_queue.is_empty()
-                    && (self.running_gen_count < self.max_in_flight
+                    && (self.running_gen_count < gen_limit
                         || self.queue.len() < IO_BACKPRESSURE_GEN_QUEUE_LIMIT
                         || match (self.io_queue.peek(), self.queue.peek()) {
                             (Some(io_top), Some(gen_top)) => io_top > gen_top,
@@ -2081,9 +2169,7 @@ impl GenerationSchedule {
                     if node.in_degree != 0 || self.blocked_stages.contains_key(&task.1) {
                         continue;
                     }
-                    if node.stage != StagedChunkEnum::Empty
-                        && self.running_gen_count >= self.max_in_flight
-                    {
+                    if node.stage != StagedChunkEnum::Empty && self.running_gen_count >= gen_limit {
                         node.in_queue = true;
                         self.queue.push(task);
                         continue;
@@ -2291,6 +2377,13 @@ impl GenerationSchedule {
                             let result = crate::chunk_system::worker_logic::run_generation(
                                 pos, cache, stage, &level,
                             );
+                            if let RecvChunk::Generation(data) = &result {
+                                for chunk in &data.chunks {
+                                    if let Chunk::Level(chunk_data) = chunk {
+                                        level.precompute_structure_spawn_bounds(chunk_data);
+                                    }
+                                }
+                            }
                             let _ = send_chunk.send((pos, result));
                         });
                     }
@@ -2380,15 +2473,7 @@ impl GenerationSchedule {
                     prof_sort_calls += 1;
                     prof_sort_us += t_s.elapsed().as_micros();
                 }
-            } else if (self.running_gen_count >= self.max_in_flight || self.queue.is_empty())
-                && (self.running_task_count - self.running_gen_count >= MAX_IN_FLIGHT_IO
-                    || self.io_queue.is_empty()
-                    || (self.running_gen_count >= self.max_in_flight
-                        && self.queue.len() >= IO_BACKPRESSURE_GEN_QUEUE_LIMIT
-                        && self.queue.peek().is_some_and(|gen_top| {
-                            self.io_queue.peek().is_none_or(|io_top| io_top <= gen_top)
-                        })))
-            {
+            } else if self.dispatch_at_capacity() {
                 // Queue has tasks, but all dispatchable worker pools are at capacity.
                 // Wait for an in-flight worker to finish instead of busy-spinning.
                 match self.recv_chunk.recv_timeout(Duration::from_millis(5)) {

@@ -27,6 +27,7 @@ use pumpkin_world::generation::proto_chunk::GenerationCache;
 use pumpkin_world::world::BlockAccessor;
 use rand::seq::IndexedRandom;
 use rand::{RngExt, rng};
+use rayon::prelude::*;
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use std::fmt;
 use std::sync::Arc;
@@ -699,20 +700,21 @@ impl SpawnState {
         let potential = PotentialCalculator::default();
         let local_mob_cap = LocalMobCapCalculator::for_world(world);
         let counter = MobCounts::default();
-        for entity in entities.load().iter() {
+        let entities_guard = entities.load();
+        let process_entity = |entity: &Arc<dyn EntityBase>| {
             let base_entity = entity.get_entity();
             if base_entity.is_removed() {
-                continue;
+                return;
             }
             if let Some(mob) = entity.get_mob()
                 && (mob.get_mob_entity().persistence_required.load(Relaxed)
                     || mob.requires_custom_persistence())
             {
-                continue;
+                return;
             }
             let entity_type = base_entity.entity_type;
             if entity_type.category == &MobCategory::MISC {
-                continue;
+                return;
             }
             let chunk_pos = base_entity.chunk_pos.load();
             let entity_pos = base_entity.block_pos.load();
@@ -726,6 +728,17 @@ impl SpawnState {
                 local_mob_cap.add_mob(chunk_pos, world, entity_type.category);
             }
             counter.add(entity_type.category);
+        };
+        if entities_guard.len() >= 512 {
+            entities_guard.par_chunks(256).for_each(|batch| {
+                for entity in batch {
+                    process_entity(entity);
+                }
+            });
+        } else {
+            for entity in entities_guard.iter() {
+                process_entity(entity);
+            }
         }
         Self {
             spawnable_chunk_count: chunk_count,
@@ -778,14 +791,14 @@ impl SpawnState {
     }
 }
 
-#[must_use]
-pub fn get_filtered_spawning_categories(
-    state: &SpawnState,
-    spawn_friendlies: bool,
-    spawn_enemies: bool,
-    spawn_passives: bool,
-    world_age: i64,
-) -> Vec<&'static MobCategory> {
+/// Returns `(interval, prime_offset)` so categories stagger instead of colliding
+/// on `world_age = 0, 40, 80, ..., 400`. When `interval == 1`, `is_multiple_of(1)`
+/// is always true for vanilla parity.
+#[inline]
+const fn category_schedule(
+    spawning_cfg: &pumpkin_config::beetroot::BeetrootSpawningConfig,
+    category: &'static MobCategory,
+) -> Option<(u64, u64)> {
     const MONSTER: usize = MobCategory::MONSTER.id;
     const CREATURE: usize = MobCategory::CREATURE.id;
     const AMBIENT: usize = MobCategory::AMBIENT.id;
@@ -794,6 +807,51 @@ pub fn get_filtered_spawning_categories(
     const UNDERGROUND_WATER_CREATURE: usize = MobCategory::UNDERGROUND_WATER_CREATURE.id;
     const AXOLOTLS: usize = MobCategory::AXOLOTLS.id;
 
+    match category.id {
+        MONSTER => Some((spawning_cfg.ticks_per_monster_spawns, 0)),
+        CREATURE => Some((spawning_cfg.ticks_per_animal_spawns, 1)),
+        AMBIENT => Some((spawning_cfg.ticks_per_ambient_spawns, 7)),
+        WATER_CREATURE => Some((spawning_cfg.ticks_per_water_spawns, 13)),
+        WATER_AMBIENT => Some((spawning_cfg.ticks_per_water_ambient_spawns, 19)),
+        UNDERGROUND_WATER_CREATURE => Some((spawning_cfg.ticks_per_underground_water_spawns, 29)),
+        AXOLOTLS => Some((spawning_cfg.ticks_per_axolotl_spawns, 37)),
+        _ => None,
+    }
+}
+
+#[must_use]
+pub fn has_any_category_due(world_age: i64, spawn_friendlies: bool, spawn_enemies: bool) -> bool {
+    let spawning_cfg = &pumpkin_config::beetroot::get().spawning;
+    let age = world_age.max(0) as u64;
+    for category in MobCategory::SPAWNING_CATEGORIES {
+        let is_type_allowed = if category.is_friendly {
+            spawn_friendlies
+        } else {
+            spawn_enemies
+        };
+        if !is_type_allowed {
+            continue;
+        }
+        if let Some((interval, offset)) = category_schedule(spawning_cfg, category)
+            && (interval == 0 || !age.wrapping_add(offset).is_multiple_of(interval))
+        {
+            continue;
+        }
+        if configured_mob_cap(category) > 0 {
+            return true;
+        }
+    }
+    false
+}
+
+#[must_use]
+pub fn get_filtered_spawning_categories(
+    state: &SpawnState,
+    spawn_friendlies: bool,
+    spawn_enemies: bool,
+    spawn_passives: bool,
+    world_age: i64,
+) -> Vec<&'static MobCategory> {
     let spawning_cfg = &pumpkin_config::beetroot::get().spawning;
     let age = world_age.max(0) as u64;
     let mut ret = Vec::with_capacity(MobCategory::SPAWNING_CATEGORIES.len());
@@ -812,18 +870,8 @@ pub fn get_filtered_spawning_categories(
             continue;
         }
 
-        let interval = match category.id {
-            MONSTER => Some(spawning_cfg.ticks_per_monster_spawns),
-            CREATURE => Some(spawning_cfg.ticks_per_animal_spawns),
-            AMBIENT => Some(spawning_cfg.ticks_per_ambient_spawns),
-            WATER_CREATURE => Some(spawning_cfg.ticks_per_water_spawns),
-            WATER_AMBIENT => Some(spawning_cfg.ticks_per_water_ambient_spawns),
-            UNDERGROUND_WATER_CREATURE => Some(spawning_cfg.ticks_per_underground_water_spawns),
-            AXOLOTLS => Some(spawning_cfg.ticks_per_axolotl_spawns),
-            _ => None,
-        };
-        if let Some(interval) = interval
-            && (interval == 0 || !age.is_multiple_of(interval))
+        if let Some((interval, offset)) = category_schedule(spawning_cfg, category)
+            && (interval == 0 || !age.wrapping_add(offset).is_multiple_of(interval))
         {
             continue;
         }

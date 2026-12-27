@@ -36,7 +36,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 use std::{
     path::PathBuf,
-    sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering},
     thread,
 };
 use tokio::time::timeout;
@@ -94,6 +94,9 @@ pub struct Level {
     schedule_tick_counts: AtomicU64,
     /// Level tick the scheduled ticks count from; advanced by `get_tick_data`.
     tick_clock: AtomicI64,
+    /// Smoothed main-thread tick duration in milliseconds, updated by `World::tick`
+    /// to backpressure background chunk generation and IO under heavy load.
+    pub tick_pressure_ms: Arc<AtomicU32>,
 
     // Chunks that are paired with chunk watchers. When a chunk is no longer watched, it is removed
     // from the loaded chunks map and sent to the underlying ChunkIO
@@ -179,6 +182,7 @@ impl TickData {
 #[derive(Clone, Copy)]
 pub struct RandomTickSample {
     pub position: BlockPos,
+    pub state_id: BlockStateId,
     pub tick_block: bool,
     pub tick_fluid: bool,
 }
@@ -457,6 +461,7 @@ impl Level {
             entity_saver,
             schedule_tick_counts: AtomicU64::new(0),
             tick_clock: AtomicI64::new(0),
+            tick_pressure_ms: Arc::new(AtomicU32::new(0)),
             loaded_chunks: Arc::default(),
             io_lock: Arc::default(),
             loaded_chunk_changes: Arc::new(SegQueue::new()),
@@ -817,6 +822,7 @@ impl Level {
                             y_base + y_in_section as i32,
                             chunk_z_base + z_offset as i32,
                         ),
+                        state_id: block_state_id,
                         tick_block,
                         tick_fluid,
                     });
@@ -834,6 +840,51 @@ impl Level {
         random_tick_speed: i64,
     ) {
         const PARALLEL_THRESHOLD: usize = 512;
+
+        if random_tick_speed > 0 && active_chunks.len() >= PARALLEL_THRESHOLD {
+            let active_list: Vec<Vector2<i32>> = active_chunks.iter().copied().collect();
+            self.get_tick_data_with_active_list(
+                ticks,
+                active_chunks,
+                &active_list,
+                random_tick_speed,
+            );
+            return;
+        }
+
+        let samples_per_section = random_tick_speed.max(0);
+        ticks.clear();
+        self.tick_clock.fetch_add(1, Ordering::Relaxed);
+        self.apply_entity_tick_updates(ticks);
+
+        // 1. Process active chunks (random ticks, block entities)
+        if samples_per_section > 0 {
+            ticks.random_ticks.reserve(active_chunks.len() * 3);
+            let mut rng = rand::rng();
+            for &pos in active_chunks {
+                self.collect_random_tick_samples(
+                    pos,
+                    samples_per_section,
+                    &mut rng,
+                    &mut ticks.random_ticks,
+                );
+            }
+        }
+
+        // 2. Scheduled block ticks. Fluid ticks follow in `collect_fluid_ticks`.
+        self.finish_block_tick_collection(ticks, active_chunks);
+    }
+
+    /// Advances the level tick and fills `ticks` (cleared first) with the due random and block
+    /// ticks using a pre-collected `active_list` slice to avoid allocating a chunk list per tick.
+    pub fn get_tick_data_with_active_list(
+        &self,
+        ticks: &mut TickData,
+        active_chunks: &FxHashSet<Vector2<i32>>,
+        active_list: &[Vector2<i32>],
+        random_tick_speed: i64,
+    ) {
+        const PARALLEL_THRESHOLD: usize = 512;
         const BATCH_SIZE: usize = 256;
 
         let samples_per_section = random_tick_speed.max(0);
@@ -843,9 +894,8 @@ impl Level {
 
         // 1. Process active chunks (random ticks, block entities)
         if samples_per_section > 0 {
-            if active_chunks.len() >= PARALLEL_THRESHOLD {
-                let positions: Vec<Vector2<i32>> = active_chunks.iter().copied().collect();
-                let batches: Vec<Vec<RandomTickSample>> = positions
+            if active_list.len() >= PARALLEL_THRESHOLD {
+                let batches: Vec<Vec<RandomTickSample>> = active_list
                     .par_chunks(BATCH_SIZE)
                     .map(|batch| {
                         let mut rng = rand::rng();
@@ -867,9 +917,9 @@ impl Level {
                     ticks.random_ticks.extend(batch);
                 }
             } else {
-                ticks.random_ticks.reserve(active_chunks.len() * 3);
+                ticks.random_ticks.reserve(active_list.len() * 3);
                 let mut rng = rand::rng();
-                for &pos in active_chunks {
+                for &pos in active_list {
                     self.collect_random_tick_samples(
                         pos,
                         samples_per_section,
@@ -881,6 +931,14 @@ impl Level {
         }
 
         // 2. Scheduled block ticks. Fluid ticks follow in `collect_fluid_ticks`.
+        self.finish_block_tick_collection(ticks, active_chunks);
+    }
+
+    fn finish_block_tick_collection(
+        &self,
+        ticks: &mut TickData,
+        active_chunks: &FxHashSet<Vector2<i32>>,
+    ) {
         self.snapshot_scheduled_chunks(ticks);
         self.collect_due(
             active_chunks,
@@ -992,9 +1050,12 @@ impl Level {
             }
         }
         drop(entity_ready);
-        merge.merge(out, |index, next, ticks| {
+        let max_ticks = pumpkin_config::beetroot::get()
+            .world
+            .effective_max_scheduled_ticks();
+        merge.merge(max_ticks, out, |index, next, ticks| {
             let chunk = self.loaded_chunks.get(&chunks[index])?;
-            queue(chunk.value(), None).drain_due(now, next, ticks)
+            queue(chunk.value(), None).drain_due(now, next, max_ticks, ticks)
         });
     }
 
@@ -1005,7 +1066,12 @@ impl Level {
         pos: Vector2<i32>,
         active_chunks: &FxHashSet<Vector2<i32>>,
     ) -> bool {
-        (-1..=1).any(|dx| (-1..=1).any(|dz| active_chunks.contains(&pos.add_raw(dx, dz))))
+        if active_chunks.contains(&pos) {
+            return true;
+        }
+        (-1..=1).any(|dx| {
+            (-1..=1).any(|dz| (dx != 0 || dz != 0) && active_chunks.contains(&pos.add_raw(dx, dz)))
+        })
     }
 
     #[must_use]
@@ -1643,13 +1709,10 @@ impl Level {
         self.try_get_biome(position).unwrap_or(&Biome::THE_VOID)
     }
 
-    pub fn with_structure_spawn_bounds<R>(
+    fn resolve_structure_spawn_bounds(
         &self,
-        position: &BlockPos,
-        f: impl FnOnce(&[crate::chunk::ChunkStructureBounds]) -> R,
-    ) -> Option<R> {
-        let chunk_pos = position.chunk_position();
-        let chunk = self.loaded_chunks.get(&chunk_pos)?.value().clone();
+        chunk: &ChunkData,
+    ) -> Arc<crate::chunk::StructureSpawnBounds> {
         let world_gen = self.world_gen.load();
         if let Some(cached) = chunk.structure_spawn_bounds.load().as_ref()
             && cached
@@ -1657,7 +1720,7 @@ impl Level {
                 .as_ref()
                 .is_none_or(|source| std::ptr::eq(source.as_ptr(), Arc::as_ptr(&world_gen)))
         {
-            return Some(f(&cached.bounds));
+            return cached.clone();
         }
         let mut failed = false;
         let bounds = world_gen
@@ -1690,6 +1753,21 @@ impl Level {
         if !failed {
             chunk.structure_spawn_bounds.store(Some(cached.clone()));
         }
+        cached
+    }
+
+    pub fn precompute_structure_spawn_bounds(&self, chunk: &ChunkData) {
+        let _ = self.resolve_structure_spawn_bounds(chunk);
+    }
+
+    pub fn with_structure_spawn_bounds<R>(
+        &self,
+        position: &BlockPos,
+        f: impl FnOnce(&[crate::chunk::ChunkStructureBounds]) -> R,
+    ) -> Option<R> {
+        let chunk_pos = position.chunk_position();
+        let chunk = self.loaded_chunks.get(&chunk_pos)?.value().clone();
+        let cached = self.resolve_structure_spawn_bounds(&chunk);
         Some(f(&cached.bounds))
     }
 

@@ -111,7 +111,7 @@ use std::{
 use pumpkin_util::math::position::BlockPos;
 use rustc_hash::FxHashSet;
 
-use crate::tick::{MAX_SCHEDULED_TICKS_PER_TICK, OrderedTick, ScheduledTick, TickPriority};
+use crate::tick::{OrderedTick, ScheduledTick, TickPriority};
 
 /// Scheduled ticks of one chunk, like vanilla `LevelChunkTicks`. See the module docs for the
 /// whole flow. Buffers keep their capacity when they drain.
@@ -168,10 +168,11 @@ impl<'a, T: std::hash::Hash + Eq> ChunkTickScheduler<&'a T> {
         &self,
         now: i64,
         next_best: Option<(TickPriority, i64)>,
+        max_ticks: usize,
         out: &mut Vec<OrderedTick<&'a T>>,
     ) -> Option<(TickPriority, i64)> {
         let mut inner = self.lock();
-        while out.len() < MAX_SCHEDULED_TICKS_PER_TICK {
+        while out.len() < max_ticks {
             let Reverse(head) = inner.queue.peek()?;
             if head.trigger_tick > now {
                 break;
@@ -301,6 +302,7 @@ impl<T> Default for ChunkTickScheduler<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tick::MAX_SCHEDULED_TICKS_PER_TICK;
 
     static A: u8 = 0;
     static B: u8 = 1;
@@ -321,7 +323,7 @@ mod tests {
     fn step(scheduler: &ChunkTickScheduler<&'static u8>, now: i64) -> Vec<i32> {
         let mut out = Vec::new();
         scheduler.due_head(now);
-        scheduler.drain_due(now, None, &mut out);
+        scheduler.drain_due(now, None, MAX_SCHEDULED_TICKS_PER_TICK, &mut out);
         out.iter().map(|t| t.position.0.x).collect()
     }
 

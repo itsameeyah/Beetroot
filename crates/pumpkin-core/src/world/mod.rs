@@ -452,6 +452,7 @@ pub struct World {
     pub spawn_state: ArcSwap<SpawnState>,
     natural_spawn_chunk_cache: std::sync::Mutex<NaturalSpawnChunkCache>,
     pub active_chunks: RwLock<Arc<FxHashSet<Vector2<i32>>>>,
+    active_chunks_list: ArcSwap<Vec<Vector2<i32>>>,
     /// Scheduled and random tick buffers, reused every tick.
     tick_data: std::sync::Mutex<pumpkin_world::level::TickData>,
     pub(crate) navigation_change_sequence: std::sync::atomic::AtomicU64,
@@ -681,6 +682,7 @@ impl World {
             spawn_state: ArcSwap::new(Arc::new(SpawnState::empty())),
             natural_spawn_chunk_cache: std::sync::Mutex::new(NaturalSpawnChunkCache::default()),
             active_chunks: RwLock::new(Arc::default()),
+            active_chunks_list: ArcSwap::new(Arc::new(Vec::new())),
             tick_data: std::sync::Mutex::default(),
             navigation_change_sequence: std::sync::atomic::AtomicU64::new(0),
             tick_spawns: std::sync::Mutex::new(Vec::new()),
@@ -971,11 +973,15 @@ impl World {
         }
         true
     }
+    pub fn update_active_chunks(self: &Arc<Self>) {
+        self.update_active_chunks_inner(true);
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "active chunk tracking combines players and force tickets"
     )]
-    pub fn update_active_chunks(self: &Arc<Self>) {
+    fn update_active_chunks_inner(self: &Arc<Self>, rebuild_spawn_state: bool) {
         let sim_dist = self.server.upgrade().map_or(16, |s| {
             s.advanced_config.networking.java.simulation_distance.get()
         }) as i32;
@@ -1009,6 +1015,7 @@ impl World {
             .active_chunks
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prev_active_len = active_chunks.len();
         let mut newly_active = Vec::new();
         let mut migrations = Vec::new();
         let mut loaded_for_poi = FxHashSet::default();
@@ -1047,6 +1054,13 @@ impl World {
             Arc::make_mut(&mut active_chunks),
             &mut newly_active,
         );
+        if !newly_active.is_empty()
+            || active_chunks.len() != prev_active_len
+            || self.active_chunks_list.load().len() != active_chunks.len()
+        {
+            self.active_chunks_list
+                .store(Arc::new(active_chunks.iter().copied().collect()));
+        }
 
         // An active position can unload and reload between drains. Deduplicate only
         // within this pass so the replacement chunk gets its own migration.
@@ -1075,12 +1089,14 @@ impl World {
         }
         drop(active_chunks);
         drop(tracker);
-        let spawnable_chunks = self.count_natural_spawn_chunks(
-            players
-                .iter()
-                .filter(|player| spectators_generate_chunks || !player.is_spectator())
-                .map(|player| player.get_entity().chunk_pos.load()),
-        );
+        let spawnable_chunks = rebuild_spawn_state.then(|| {
+            self.count_natural_spawn_chunks(
+                players
+                    .iter()
+                    .filter(|player| spectators_generate_chunks || !player.is_spectator())
+                    .map(|player| player.get_entity().chunk_pos.load()),
+            )
+        });
         for &pos in &loaded_for_poi {
             self.index_test_instance_pois(pos);
             self.restore_moving_blocks(pos);
@@ -1167,11 +1183,13 @@ impl World {
             }
         }
 
-        self.spawn_state.store(Arc::new(SpawnState::new(
-            spawnable_chunks,
-            &self.entities,
-            self,
-        )));
+        if let Some(spawnable_chunks) = spawnable_chunks {
+            self.spawn_state.store(Arc::new(SpawnState::new(
+                spawnable_chunks,
+                &self.entities,
+                self,
+            )));
+        }
     }
 
     fn process_poi_chunks(&self) {
@@ -1689,12 +1707,21 @@ impl World {
     /// The block entities to tick: all in `active_chunks`, and the moving blocks in the ring
     /// around them, where block events already start pistons.
     // TODO: vanilla also ticks other block entities in the ring.
+    #[cfg(test)]
     fn block_entities_to_tick(
         self: &Arc<Self>,
         active_chunks: &FxHashSet<Vector2<i32>>,
     ) -> Vec<Arc<dyn BlockEntity>> {
+        self.block_entities_to_tick_with_active_list(active_chunks, &[])
+    }
+
+    fn block_entities_to_tick_with_active_list(
+        self: &Arc<Self>,
+        active_chunks: &FxHashSet<Vector2<i32>>,
+        active_list: &[Vector2<i32>],
+    ) -> Vec<Arc<dyn BlockEntity>> {
         let mut block_entities =
-            Self::active_block_entities(&self.ticking_block_entities, active_chunks);
+            Self::active_block_entities(&self.ticking_block_entities, active_chunks, active_list);
         let in_ring = |chunk| {
             !active_chunks.contains(&chunk) && Level::in_block_ticking_range(chunk, active_chunks)
         };
@@ -1730,6 +1757,8 @@ impl World {
 
     #[expect(clippy::too_many_lines)]
     pub fn tick(self: &Arc<Self>, server: &Arc<Server>) {
+        static PROF_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let prof_enabled = *PROF_ENABLED.get_or_init(|| std::env::var_os("BEETROOT_PROF").is_some());
         let start = std::time::Instant::now();
 
         self.drain_pending_async_spawns();
@@ -1752,12 +1781,26 @@ impl World {
         self.refresh_spatial_players();
         // Vanilla `ServerLevel.tick` is handling the tick from its start through `runBlockEvents`.
         self.handling_tick.store(true, Ordering::Relaxed);
-        self.update_active_chunks();
+        // `tick_environment` advances `world_age` by 1 before `spawn_list_for_tick` runs.
+        let rebuild_spawn_state = {
+            let info = self.level_info.load();
+            let spawn_mobs = info.game_rules.spawn_mobs;
+            let spawn_enemies = info.difficulty != Difficulty::Peaceful
+                && info.game_rules.spawn_monsters
+                && spawn_mobs;
+            natural_spawner::has_any_category_due(
+                self.get_world_age().saturating_add(1),
+                spawn_mobs,
+                spawn_enemies,
+            )
+        };
+        self.update_active_chunks_inner(rebuild_spawn_state);
         let active_chunks = self
             .active_chunks
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
+        let active_list = self.active_chunks_list.load();
         self.tick_environment();
         {
             let _raids_tick = self
@@ -1790,7 +1833,8 @@ impl World {
         // tick-thread slice here; leftover lighting can lag a few ticks behind the blocks.
         self.level.light_engine.drain_queued(&self.level);
         let t_chunks = std::time::Instant::now();
-        self.tick_chunks_with_active(&active_chunks);
+        let chunk_sub_timings =
+            self.tick_chunks_with_active(&active_chunks, &active_list, prof_enabled);
         let chunk_elapsed = t_chunks.elapsed();
         // After player packets and scheduled ticks, before entities, like vanilla: a block
         // placed by a packet is already there when an event queued last tick runs.
@@ -1848,10 +1892,20 @@ impl World {
                     .map(|player| player.prepare_chunk_batch_for_tick(self, server))
                     .collect()
             };
+        let pressure = self.level.tick_pressure_ms.load(Ordering::Relaxed);
+        let max_unique_encode = if pressure >= 42 {
+            64
+        } else if pressure >= 36 {
+            128
+        } else if pressure >= 28 {
+            256
+        } else {
+            512
+        };
         crate::net::chunk_sender::ChunkSender::encode_unique_batch_misses(
             &prepared_batches,
             self,
-            512,
+            max_unique_encode,
         );
         players
             .par_iter()
@@ -2145,7 +2199,8 @@ impl World {
             .update_all_with_player_velocities(self, &pending_velocities);
         let tracker_elapsed = t_tracker.elapsed();
 
-        let ticking_block_entities = self.block_entities_to_tick(&active_chunks);
+        let ticking_block_entities =
+            self.block_entities_to_tick_with_active_list(&active_chunks, &active_list);
         let block_entity_count = ticking_block_entities.len();
 
         let t_be = std::time::Instant::now();
@@ -2177,7 +2232,7 @@ impl World {
             }
         }
         // Drained after all ticks, so changes (hopper -> chest) land in the same tick.
-        self.flush_block_entities(self.dirty_active_block_entities(&active_chunks));
+        self.flush_block_entities(self.dirty_active_block_entities(&active_chunks, &active_list));
         if self.level.chunk_save_hook.load().is_none() {
             self.attach_level_hooks();
         }
@@ -2194,31 +2249,60 @@ impl World {
         }
 
         let total_elapsed = start.elapsed();
-        {
-            static PROF_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let tick_ms = u32::try_from(total_elapsed.as_millis()).unwrap_or(u32::MAX);
+        let prev = self.level.tick_pressure_ms.load(Ordering::Relaxed);
+        let next = if tick_ms >= prev {
+            tick_ms
+        } else {
+            (prev.saturating_mul(3).saturating_add(tick_ms)) / 4
+        };
+        self.level.tick_pressure_ms.store(next, Ordering::Relaxed);
+        if prof_enabled {
             static TICK_COUNTER: std::sync::atomic::AtomicU64 =
                 std::sync::atomic::AtomicU64::new(0);
-            if *PROF_ENABLED.get_or_init(|| std::env::var_os("BEETROOT_PROF").is_some())
-                && player_count > 0
+            if player_count > 0
                 && TICK_COUNTER
                     .fetch_add(1, Ordering::Relaxed)
                     .is_multiple_of(5)
             {
-                info!(
-                    "[PROF] tick={:.1}ms p={} e={} | pkt={:.1}ms chk={:.1}ms ptick={:.1}ms push={:.1}ms touch={:.1}ms ent={:.1}ms vel={:.1}ms trk={:.1}ms be={:.1}ms",
-                    total_elapsed.as_secs_f64() * 1000.0,
-                    player_count,
-                    entity_count,
-                    packet_elapsed.as_secs_f64() * 1000.0,
-                    chunk_elapsed.as_secs_f64() * 1000.0,
-                    player_tick_elapsed.as_secs_f64() * 1000.0,
-                    push_elapsed.as_secs_f64() * 1000.0,
-                    touch_elapsed.as_secs_f64() * 1000.0,
-                    entity_elapsed.as_secs_f64() * 1000.0,
-                    vel_elapsed.as_secs_f64() * 1000.0,
-                    tracker_elapsed.as_secs_f64() * 1000.0,
-                    block_entity_elapsed.as_secs_f64() * 1000.0,
-                );
+                let chk_ms = chunk_elapsed.as_secs_f64() * 1000.0;
+                if let Some([td, bf, rt, sp]) = chunk_sub_timings {
+                    info!(
+                        "[PROF] tick={:.1}ms p={} e={} | pkt={:.1}ms chk={:.1}ms(td={:.1},bf={:.1},rt={:.1},sp={:.1}) ptick={:.1}ms push={:.1}ms touch={:.1}ms ent={:.1}ms vel={:.1}ms trk={:.1}ms be={:.1}ms",
+                        total_elapsed.as_secs_f64() * 1000.0,
+                        player_count,
+                        entity_count,
+                        packet_elapsed.as_secs_f64() * 1000.0,
+                        chk_ms,
+                        td.as_secs_f64() * 1000.0,
+                        bf.as_secs_f64() * 1000.0,
+                        rt.as_secs_f64() * 1000.0,
+                        sp.as_secs_f64() * 1000.0,
+                        player_tick_elapsed.as_secs_f64() * 1000.0,
+                        push_elapsed.as_secs_f64() * 1000.0,
+                        touch_elapsed.as_secs_f64() * 1000.0,
+                        entity_elapsed.as_secs_f64() * 1000.0,
+                        vel_elapsed.as_secs_f64() * 1000.0,
+                        tracker_elapsed.as_secs_f64() * 1000.0,
+                        block_entity_elapsed.as_secs_f64() * 1000.0,
+                    );
+                } else {
+                    info!(
+                        "[PROF] tick={:.1}ms p={} e={} | pkt={:.1}ms chk={:.1}ms ptick={:.1}ms push={:.1}ms touch={:.1}ms ent={:.1}ms vel={:.1}ms trk={:.1}ms be={:.1}ms",
+                        total_elapsed.as_secs_f64() * 1000.0,
+                        player_count,
+                        entity_count,
+                        packet_elapsed.as_secs_f64() * 1000.0,
+                        chk_ms,
+                        player_tick_elapsed.as_secs_f64() * 1000.0,
+                        push_elapsed.as_secs_f64() * 1000.0,
+                        touch_elapsed.as_secs_f64() * 1000.0,
+                        entity_elapsed.as_secs_f64() * 1000.0,
+                        vel_elapsed.as_secs_f64() * 1000.0,
+                        tracker_elapsed.as_secs_f64() * 1000.0,
+                        block_entity_elapsed.as_secs_f64() * 1000.0,
+                    );
+                }
             }
         }
         if total_elapsed.as_millis() > 50 {
@@ -2608,11 +2692,17 @@ impl World {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        self.tick_chunks_with_active(&active_chunks);
+        let active_list: Vec<Vector2<i32>> = active_chunks.iter().copied().collect();
+        self.tick_chunks_with_active(&active_chunks, &active_list, false);
     }
 
     #[expect(clippy::too_many_lines)]
-    fn tick_chunks_with_active(self: &Arc<Self>, active_chunks: &FxHashSet<Vector2<i32>>) {
+    fn tick_chunks_with_active(
+        self: &Arc<Self>,
+        active_chunks: &FxHashSet<Vector2<i32>>,
+        active_list: &[Vector2<i32>],
+        prof_enabled: bool,
+    ) -> Option<[std::time::Duration; 4]> {
         const BATCH_SIZE: usize = 32;
         let random_tick_speed = self.level_info.load().game_rules.random_tick_speed;
 
@@ -2624,8 +2714,15 @@ impl World {
         );
         // Collected ticks leave their chunk, so it must stay loaded until they ran.
         let unloads = self.level.hold_unloads();
-        self.level
-            .get_tick_data(&mut tick_data, active_chunks, random_tick_speed);
+        let t_td = prof_enabled.then(std::time::Instant::now);
+        self.level.get_tick_data_with_active_list(
+            &mut tick_data,
+            active_chunks,
+            active_list,
+            random_tick_speed,
+        );
+        let td_elapsed = t_td.as_ref().map_or(std::time::Duration::ZERO, std::time::Instant::elapsed);
+        let t_bf = prof_enabled.then(std::time::Instant::now);
 
         // 1. Block ticks, then fluid ticks, one at a time in collected order (vanilla
         // `ServerLevel.tick`). Redstone depends on this order.
@@ -2673,9 +2770,12 @@ impl World {
             }
         }
         drop(unloads);
+        let bf_elapsed = t_bf.as_ref().map_or(std::time::Duration::ZERO, std::time::Instant::elapsed);
 
         // 3. Parallel Random Ticks via Rayon
         // TODO: vanilla runs these in order too; observers on crops get their tick order from it.
+        let t_rt = prof_enabled.then(std::time::Instant::now);
+        let no_prior_ticks = tick_data.block_ticks.is_empty() && tick_data.fluid_ticks.is_empty();
         let world: &Arc<Self> = self;
         tick_data
             .random_ticks
@@ -2683,7 +2783,17 @@ impl World {
             .for_each(|batch| {
                 for scheduled_tick in batch {
                     let pos = scheduled_tick.position;
-                    let (block_and_state, fluid) =
+                    let (block_and_state, fluid) = if no_prior_ticks {
+                        let state_id = scheduled_tick.state_id;
+                        (
+                            scheduled_tick
+                                .tick_block
+                                .then(|| (state_id.to_block(), state_id)),
+                            scheduled_tick
+                                .tick_fluid
+                                .then(|| Fluid::of_block_state(state_id)),
+                        )
+                    } else {
                         match (scheduled_tick.tick_block, scheduled_tick.tick_fluid) {
                             (true, true) => {
                                 let state_id = world.get_block_state_id(&pos);
@@ -2695,7 +2805,8 @@ impl World {
                             (true, false) => (Some(world.get_block_and_state_id(&pos)), None),
                             (false, true) => (None, Some(world.get_fluid(&pos))),
                             (false, false) => (None, None),
-                        };
+                        }
+                    };
 
                     if let Some((block, state_id)) = block_and_state
                         && let Some(pumpkin_block) =
@@ -2721,6 +2832,8 @@ impl World {
             .tick_data
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = tick_data;
+        let rt_elapsed = t_rt.as_ref().map_or(std::time::Duration::ZERO, std::time::Instant::elapsed);
+        let t_sp = prof_enabled.then(std::time::Instant::now);
 
         // 4. Calculate Spawn List (Sequential setup)
         let spawn_state = self.spawn_state.load();
@@ -2837,8 +2950,7 @@ impl World {
             Vec::new()
         };
 
-        if active_chunks.len() >= 512 {
-            let active_list: Vec<Vector2<i32>> = active_chunks.iter().copied().collect();
+        if active_list.len() >= 512 {
             let batches: Vec<_> = active_list
                 .par_chunks(256)
                 .map(|batch| {
@@ -3013,6 +3125,7 @@ impl World {
             self.village_siege.tick(self, spawn_enemies);
             self.wandering_trader_spawner.tick(self);
         }
+        t_sp.map(|start| [td_elapsed, bf_elapsed, rt_elapsed, start.elapsed()])
     }
 
     fn try_freeze_water_at(self: &Arc<Self>, below_pos: &BlockPos) {
@@ -6957,7 +7070,30 @@ impl World {
     fn active_block_entities(
         entities: &DashMap<Vector2<i32>, FxHashMap<BlockPos, Arc<dyn BlockEntity>>, FxBuildHasher>,
         active_chunks: &FxHashSet<Vector2<i32>>,
+        active_list: &[Vector2<i32>],
     ) -> Vec<Arc<dyn BlockEntity>> {
+        if entities.is_empty() {
+            return Vec::new();
+        }
+        // `dashmap` 6.2 without `raw-api` keeps `shards()` crate-private, so parallelize
+        // across the cached `active_list` with shared read locks instead.
+        if active_list.len() >= 512 {
+            return active_list
+                .par_chunks(256)
+                .map(|batch| {
+                    let mut local = Vec::new();
+                    for pos in batch {
+                        if let Some(chunk) = entities.get(pos) {
+                            local.extend(chunk.values().cloned());
+                        }
+                    }
+                    local
+                })
+                .reduce(Vec::new, |mut acc, batch| {
+                    acc.extend(batch);
+                    acc
+                });
+        }
         let mut snapshot = Vec::new();
         if entities.len() < active_chunks.len() {
             for chunk in entities {
@@ -6978,8 +7114,33 @@ impl World {
     fn dirty_active_block_entities(
         &self,
         active_chunks: &FxHashSet<Vector2<i32>>,
+        active_list: &[Vector2<i32>],
     ) -> Vec<Arc<dyn BlockEntity>> {
         let entities = &self.block_entities;
+        if entities.is_empty() {
+            return Vec::new();
+        }
+        if active_list.len() >= 512 {
+            return active_list
+                .par_chunks(256)
+                .map(|batch| {
+                    let mut local = Vec::new();
+                    for pos in batch {
+                        if let Some(chunk) = entities.get(pos) {
+                            for be in chunk.values() {
+                                if be.is_dirty() || be.is_comparator_dirty() {
+                                    local.push(Arc::clone(be));
+                                }
+                            }
+                        }
+                    }
+                    local
+                })
+                .reduce(Vec::new, |mut acc, batch| {
+                    acc.extend(batch);
+                    acc
+                });
+        }
         let mut snapshot = Vec::new();
         if entities.len() < active_chunks.len() {
             for chunk in entities {
@@ -7031,13 +7192,31 @@ impl World {
             let chunk_pos = be.get_position().chunk_position();
             (chunk_pos.x, chunk_pos.y)
         });
-        for group in entities
-            .chunk_by(|a, b| a.get_position().chunk_position() == b.get_position().chunk_position())
-        {
+        let flush_group = |group: &[Arc<dyn BlockEntity>]| {
             let chunk_pos = group[0].get_position().chunk_position();
             self.level.read_chunk_sync(&chunk_pos, |chunk| {
                 self.write_block_entities_to_chunk(chunk, group);
             });
+        };
+        if entities.len() >= 32 {
+            let groups: Vec<&[Arc<dyn BlockEntity>]> = entities
+                .chunk_by(|a, b| {
+                    a.get_position().chunk_position() == b.get_position().chunk_position()
+                })
+                .collect();
+            if groups.len() >= 8 {
+                groups.par_iter().for_each(|group| flush_group(group));
+            } else {
+                for group in groups {
+                    flush_group(group);
+                }
+            }
+        } else {
+            for group in entities.chunk_by(|a, b| {
+                a.get_position().chunk_position() == b.get_position().chunk_position()
+            }) {
+                flush_group(group);
+            }
         }
     }
 
@@ -8277,15 +8456,6 @@ impl NaturalSpawnChunkCache {
     }
 }
 
-/// Vanilla `ServerChunkCache.tickChunks` gates persistent categories on game
-/// time, so daylight changes do not shift the 400-tick schedule.
-fn spawn_persistent(world_age: i64) -> bool {
-    let interval = pumpkin_config::beetroot::get()
-        .spawning
-        .ticks_per_animal_spawns;
-    interval > 0 && (world_age.max(0) as u64).is_multiple_of(interval)
-}
-
 fn spawn_list_for_tick(
     world: &World,
     spawn_state: &SpawnState,
@@ -8293,12 +8463,11 @@ fn spawn_list_for_tick(
     spawn_enemies: bool,
 ) -> Vec<&'static MobCategory> {
     let world_age = world.get_world_age();
-    let spawn_passives = spawn_persistent(world_age) && spawn_mobs;
     natural_spawner::get_filtered_spawning_categories(
         spawn_state,
         spawn_mobs,
         spawn_enemies,
-        spawn_passives,
+        spawn_mobs,
         world_age,
     )
 }

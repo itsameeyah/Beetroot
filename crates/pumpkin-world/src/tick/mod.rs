@@ -169,6 +169,7 @@ impl ChunkTickMerge {
 
     pub(crate) fn merge<T>(
         &mut self,
+        max_ticks: usize,
         ticks: &mut Vec<OrderedTick<T>>,
         mut drain: impl FnMut(
             usize,
@@ -176,7 +177,8 @@ impl ChunkTickMerge {
             &mut Vec<OrderedTick<T>>,
         ) -> Option<(TickPriority, i64)>,
     ) {
-        while ticks.len() < MAX_SCHEDULED_TICKS_PER_TICK {
+        let limit = max_ticks.min(MAX_SCHEDULED_TICKS_PER_TICK);
+        while ticks.len() < limit {
             let Some(Reverse((_, _, chunk))) = self.heads.pop() else {
                 break;
             };
@@ -235,8 +237,8 @@ mod tests {
                 queue
             })
             .collect();
-        merge.merge(&mut ticks, |index, next, out| {
-            queues[index].drain_due(5, next, out)
+        merge.merge(MAX_SCHEDULED_TICKS_PER_TICK, &mut ticks, |index, next, out| {
+            queues[index].drain_due(5, next, MAX_SCHEDULED_TICKS_PER_TICK, out)
         });
         ticks.iter().map(|tick| *tick.value).collect()
     }
