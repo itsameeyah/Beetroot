@@ -27,7 +27,7 @@ use pumpkin_world::generation::proto_chunk::GenerationCache;
 use pumpkin_world::world::BlockAccessor;
 use rand::seq::IndexedRandom;
 use rand::{RngExt, rng};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
@@ -119,6 +119,8 @@ pub struct LocalMobCapCalculator {
     players_near_chunk: DashMap<Vector2<i32>, Arc<[i32]>>,
     active_players: Option<Arc<[ActiveSpawnPlayer]>>,
     player_cells: Option<Arc<FxHashMap<Vector2<i32>, Vec<usize>>>>,
+    active_player_counts: Option<Vec<MobCounts>>,
+    players_near_chunk_indices: DashMap<Vector2<i32>, Arc<[usize]>, FxBuildHasher>,
     dedup_positions: Option<Arc<[Vector3<f64>]>>,
     dedup_pos_cells: Option<Arc<FxHashMap<Vector2<i32>, Vec<usize>>>>,
 }
@@ -133,11 +135,17 @@ impl Clone for LocalMobCapCalculator {
         for r in &self.players_near_chunk {
             players_near_chunk.insert(*r.key(), r.value().clone());
         }
+        let players_near_chunk_indices = DashMap::with_hasher(FxBuildHasher);
+        for r in &self.players_near_chunk_indices {
+            players_near_chunk_indices.insert(*r.key(), r.value().clone());
+        }
         Self {
             player_mob_counts,
             players_near_chunk,
             active_players: self.active_players.clone(),
             player_cells: self.player_cells.clone(),
+            active_player_counts: self.active_player_counts.clone(),
+            players_near_chunk_indices,
             dedup_positions: self.dedup_positions.clone(),
             dedup_pos_cells: self.dedup_pos_cells.clone(),
         }
@@ -151,6 +159,8 @@ impl Default for LocalMobCapCalculator {
             players_near_chunk: DashMap::new(),
             active_players: None,
             player_cells: None,
+            active_player_counts: None,
+            players_near_chunk_indices: DashMap::with_hasher(FxBuildHasher),
             dedup_positions: None,
             dedup_pos_cells: None,
         }
@@ -204,11 +214,14 @@ impl LocalMobCapCalculator {
                     .push(dedup_idx);
             }
         }
+        let active_player_counts = Some(vec![MobCounts::default(); active.len()]);
         Self {
             player_mob_counts: DashMap::new(),
             players_near_chunk: DashMap::new(),
             active_players: Some(active.into()),
             player_cells: Some(Arc::new(cells)),
+            active_player_counts,
+            players_near_chunk_indices: DashMap::with_hasher(FxBuildHasher),
             dedup_positions: Some(dedup_positions.into()),
             dedup_pos_cells: Some(Arc::new(dedup_pos_cells)),
         }
@@ -366,7 +379,54 @@ impl LocalMobCapCalculator {
         players
     }
 
+    fn get_player_indices_near(
+        &self,
+        active_players: &[ActiveSpawnPlayer],
+        player_cells: &FxHashMap<Vector2<i32>, Vec<usize>>,
+        chunk_pos: Vector2<i32>,
+    ) -> Arc<[usize]> {
+        if let Some(indices) = self.players_near_chunk_indices.get(&chunk_pos) {
+            return indices.value().clone();
+        }
+
+        let mut near = Vec::new();
+        let cx = chunk_pos.x >> 3;
+        let cz = chunk_pos.y >> 3;
+        for dx_cell in -1..=1 {
+            for dz_cell in -1..=1 {
+                if let Some(indices) = player_cells.get(&Vector2::new(cx + dx_cell, cz + dz_cell)) {
+                    for &idx in indices {
+                        if let Some(p) = active_players.get(idx)
+                            && (chunk_pos.x - p.chunk_pos.x).abs() <= 9
+                            && (chunk_pos.y - p.chunk_pos.y).abs() <= 9
+                            && Self::calc_distance(chunk_pos, &p.pos) < 16384.0
+                        {
+                            near.push(idx);
+                        }
+                    }
+                }
+            }
+        }
+        let near: Arc<[usize]> = near.into();
+        self.players_near_chunk_indices
+            .insert(chunk_pos, near.clone());
+        near
+    }
+
     pub fn add_mob(&self, chunk_pos: Vector2<i32>, world: &World, category: &'static MobCategory) {
+        if let (Some(active_players), Some(player_cells), Some(active_counts)) = (
+            &self.active_players,
+            &self.player_cells,
+            &self.active_player_counts,
+        ) {
+            let indices = self.get_player_indices_near(active_players, player_cells, chunk_pos);
+            for &idx in indices.iter() {
+                if let Some(count) = active_counts.get(idx) {
+                    count.add(category);
+                }
+            }
+            return;
+        }
         let players = self.get_players_near(world, chunk_pos);
         for &player in players.iter() {
             self.player_mob_counts
@@ -382,6 +442,19 @@ impl LocalMobCapCalculator {
         world: &World,
         category: &'static MobCategory,
     ) {
+        if let (Some(active_players), Some(player_cells), Some(active_counts)) = (
+            &self.active_players,
+            &self.player_cells,
+            &self.active_player_counts,
+        ) {
+            let indices = self.get_player_indices_near(active_players, player_cells, chunk_pos);
+            for &idx in indices.iter() {
+                if let Some(count) = active_counts.get(idx) {
+                    count.remove(category);
+                }
+            }
+            return;
+        }
         let players = self.get_players_near(world, chunk_pos);
         for &player in players.iter() {
             if let Some(count) = self.player_mob_counts.get(&player) {
@@ -400,9 +473,11 @@ impl LocalMobCapCalculator {
         if cap <= 0 {
             return false;
         }
-        if let (Some(active_players), Some(player_cells)) =
-            (&self.active_players, &self.player_cells)
-        {
+        if let (Some(active_players), Some(player_cells), Some(active_counts)) = (
+            &self.active_players,
+            &self.player_cells,
+            &self.active_player_counts,
+        ) {
             let cx = chunk_pos.x >> 3;
             let cz = chunk_pos.y >> 3;
             for dx_cell in -1..=1 {
@@ -415,14 +490,11 @@ impl LocalMobCapCalculator {
                                 && (chunk_pos.x - p.chunk_pos.x).abs() <= 9
                                 && (chunk_pos.y - p.chunk_pos.y).abs() <= 9
                                 && Self::calc_distance(chunk_pos, &p.pos) < 16384.0
+                                && active_counts
+                                    .get(idx)
+                                    .is_some_and(|count| count.0[category.id].load(Relaxed) < cap)
                             {
-                                if let Some(count) = self.player_mob_counts.get(&p.entity_id) {
-                                    if count.0[category.id].load(Relaxed) < cap {
-                                        return true;
-                                    }
-                                } else {
-                                    return true;
-                                }
+                                return true;
                             }
                         }
                     }
@@ -628,13 +700,16 @@ impl SpawnState {
         let local_mob_cap = LocalMobCapCalculator::for_world(world);
         let counter = MobCounts::default();
         for entity in entities.load().iter() {
+            let base_entity = entity.get_entity();
+            if base_entity.is_removed() {
+                continue;
+            }
             if let Some(mob) = entity.get_mob()
                 && (mob.get_mob_entity().persistence_required.load(Relaxed)
                     || mob.requires_custom_persistence())
             {
                 continue;
             }
-            let base_entity = entity.get_entity();
             let entity_type = base_entity.entity_type;
             if entity_type.category == &MobCategory::MISC {
                 continue;
@@ -711,6 +786,14 @@ pub fn get_filtered_spawning_categories(
     spawn_passives: bool,
     world_age: i64,
 ) -> Vec<&'static MobCategory> {
+    const MONSTER: usize = MobCategory::MONSTER.id;
+    const CREATURE: usize = MobCategory::CREATURE.id;
+    const AMBIENT: usize = MobCategory::AMBIENT.id;
+    const WATER_CREATURE: usize = MobCategory::WATER_CREATURE.id;
+    const WATER_AMBIENT: usize = MobCategory::WATER_AMBIENT.id;
+    const UNDERGROUND_WATER_CREATURE: usize = MobCategory::UNDERGROUND_WATER_CREATURE.id;
+    const AXOLOTLS: usize = MobCategory::AXOLOTLS.id;
+
     let spawning_cfg = &pumpkin_config::beetroot::get().spawning;
     let age = world_age.max(0) as u64;
     let mut ret = Vec::with_capacity(MobCategory::SPAWNING_CATEGORIES.len());
@@ -729,16 +812,18 @@ pub fn get_filtered_spawning_categories(
             continue;
         }
 
-        if category.id == MobCategory::MONSTER.id
-            && (spawning_cfg.ticks_per_monster_spawns == 0
-                || !age.is_multiple_of(spawning_cfg.ticks_per_monster_spawns))
-        {
-            continue;
-        }
-
-        if category.id == MobCategory::CREATURE.id
-            && (spawning_cfg.ticks_per_animal_spawns == 0
-                || !age.is_multiple_of(spawning_cfg.ticks_per_animal_spawns))
+        let interval = match category.id {
+            MONSTER => Some(spawning_cfg.ticks_per_monster_spawns),
+            CREATURE => Some(spawning_cfg.ticks_per_animal_spawns),
+            AMBIENT => Some(spawning_cfg.ticks_per_ambient_spawns),
+            WATER_CREATURE => Some(spawning_cfg.ticks_per_water_spawns),
+            WATER_AMBIENT => Some(spawning_cfg.ticks_per_water_ambient_spawns),
+            UNDERGROUND_WATER_CREATURE => Some(spawning_cfg.ticks_per_underground_water_spawns),
+            AXOLOTLS => Some(spawning_cfg.ticks_per_axolotl_spawns),
+            _ => None,
+        };
+        if let Some(interval) = interval
+            && (interval == 0 || !age.is_multiple_of(interval))
         {
             continue;
         }

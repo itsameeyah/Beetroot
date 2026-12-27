@@ -209,6 +209,16 @@ impl Clone for TeamSignal {
     }
 }
 
+#[derive(Debug, Default)]
+struct EntityStateSignal(Arc<AtomicBool>);
+
+impl Clone for EntityStateSignal {
+    fn clone(&self) -> Self {
+        // Snapshots get their own flag so edits to a clone never flip the live signal.
+        Self(Arc::new(AtomicBool::new(self.0.load(Ordering::Acquire))))
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Scoreboard {
     track_displayed_objectives: bool,
@@ -222,6 +232,7 @@ pub struct Scoreboard {
     teams: FxHashMap<String, Team>,
     team_by_member: FxHashMap<String, String>,
     team_signal: TeamSignal,
+    entity_state_signal: EntityStateSignal,
     /// The saved file couldn't be read or moved aside yet, so it must not be overwritten.
     /// Snapshots share this.
     unread_file: Arc<AtomicBool>,
@@ -361,6 +372,7 @@ impl Scoreboard {
 
     fn insert_score(&mut self, score: ScoreboardScore) {
         self.tracked_holders.insert(score.entity_name.clone());
+        self.refresh_entity_state_signal();
         self.scores
             .entry(score.objective_name.clone())
             .or_default()
@@ -400,6 +412,27 @@ impl Scoreboard {
         self.team_signal
             .0
             .store(!self.teams.is_empty(), Ordering::Release);
+        self.refresh_entity_state_signal();
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn has_entity_state(&self) -> bool {
+        self.entity_state_signal.0.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn entity_state_signal(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.entity_state_signal.0)
+    }
+
+    #[inline]
+    fn refresh_entity_state_signal(&self) {
+        self.entity_state_signal.0.store(
+            !self.tracked_holders.is_empty() || !self.teams.is_empty(),
+            Ordering::Release,
+        );
     }
 
     #[must_use]
@@ -877,6 +910,9 @@ impl Scoreboard {
             .values()
             .any(|scores| scores.contains_key(entity_name))
             && self.tracked_holders.remove(entity_name);
+        if holder_removed {
+            self.refresh_entity_state_signal();
+        }
         if !self.track_displayed_objectives {
             target.send_je(&CResetScore::new(
                 entity_name.to_owned(),
@@ -911,6 +947,9 @@ impl Scoreboard {
         }
 
         let holder_removed = self.tracked_holders.remove(entity_name);
+        if holder_removed {
+            self.refresh_entity_state_signal();
+        }
         if !self.track_displayed_objectives || (holder_removed && self.has_displayed_objective()) {
             target.send_je(&je_packet);
         }

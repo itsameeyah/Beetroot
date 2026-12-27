@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use pumpkin_data::entity::EntityType;
@@ -118,9 +119,11 @@ fn update_cell_membership(
     }
 }
 
-#[derive(Default)]
 struct Index {
     registry: Weak<Registry>,
+    epoch: u64,
+    indexed_len: usize,
+    ptrs: Vec<usize>,
     slots: FxHashMap<i32, usize>,
     uuids: FxHashMap<Uuid, usize>,
     ranges: Vec<Option<CellRange>>,
@@ -135,13 +138,90 @@ struct Index {
     oversized: Vec<usize>,
 }
 
+impl Default for Index {
+    fn default() -> Self {
+        Self {
+            registry: Weak::new(),
+            epoch: u64::MAX,
+            indexed_len: 0,
+            ptrs: Vec::new(),
+            slots: FxHashMap::default(),
+            uuids: FxHashMap::default(),
+            ranges: Vec::new(),
+            bounds: Vec::new(),
+            types: Vec::new(),
+            listeners: Vec::new(),
+            parts: Vec::new(),
+            cells: FxHashMap::default(),
+            oversized: Vec::new(),
+        }
+    }
+}
+
 impl Index {
-    fn matches(&self, registry: &Arc<Registry>) -> bool {
-        self.registry.as_ptr() == Arc::as_ptr(registry)
+    fn matches(&self, registry: &Arc<Registry>, current_epoch: u64) -> bool {
+        self.epoch == current_epoch && self.registry.as_ptr() == Arc::as_ptr(registry)
     }
 
-    fn rebuild(&mut self, registry: &Arc<Registry>) {
+    fn prefix_matches(&self, registry: &Registry) -> bool {
+        self.ptrs.len() == self.indexed_len
+            && registry.len() >= self.indexed_len
+            && self
+                .ptrs
+                .iter()
+                .zip(registry.iter())
+                .all(|(&ptr, registered)| ptr == Arc::as_ptr(registered).cast::<()>().addr())
+    }
+
+    fn index_slot(&mut self, slot: usize, registered: &Arc<dyn EntityBase>) {
+        let entity = registered.get_entity();
+        self.ptrs.push(Arc::as_ptr(registered).cast::<()>().addr());
+        self.slots.insert(entity.entity_id, slot);
+        // The first in list order wins, like a linear search.
+        self.uuids.entry(entity.entity_uuid).or_insert(slot);
+        self.types.push(entity.entity_type);
+        if let Some(mob) = registered.get_mob() {
+            if has_game_event_listener(mob) {
+                self.listeners.push(slot);
+            }
+            mob.collect_sub_entities(&mut self.parts);
+        }
+        let bounds = entity.bounding_box.load();
+        self.bounds.push(AtomicCell::new(bounds));
+        let range = Self::entity_range(&bounds);
+        self.ranges.push(range);
+        self.insert(slot, range);
+    }
+
+    fn sync(&mut self, registry: &Arc<Registry>, current_epoch: u64) {
+        if self.epoch == current_epoch
+            && self.indexed_len > 0
+            && registry.len() >= self.indexed_len
+            && self.prefix_matches(registry)
+        {
+            let extra = registry.len() - self.indexed_len;
+            if extra > 0 {
+                self.ptrs.reserve(extra);
+                self.slots.reserve(extra);
+                self.uuids.reserve(extra);
+                self.ranges.reserve(extra);
+                self.bounds.reserve(extra);
+                self.types.reserve(extra);
+                let base = self.indexed_len;
+                for (offset, registered) in registry[base..].iter().enumerate() {
+                    self.index_slot(base + offset, registered);
+                }
+                self.indexed_len = registry.len();
+            }
+            self.registry = Arc::downgrade(registry);
+        } else {
+            self.rebuild(registry, current_epoch);
+        }
+    }
+
+    fn rebuild(&mut self, registry: &Arc<Registry>, current_epoch: u64) {
         let len = registry.len();
+        self.ptrs.clear();
         self.slots.clear();
         self.uuids.clear();
         self.ranges.clear();
@@ -151,30 +231,18 @@ impl Index {
         self.bounds.clear();
         self.listeners.clear();
         self.parts.clear();
+        self.ptrs.reserve(len);
         self.slots.reserve(len);
         self.uuids.reserve(len);
         self.ranges.reserve(len);
         self.bounds.reserve(len);
         self.types.reserve(len);
         for (slot, registered) in registry.iter().enumerate() {
-            let entity = registered.get_entity();
-            self.slots.insert(entity.entity_id, slot);
-            // The first in list order wins, like a linear search.
-            self.uuids.entry(entity.entity_uuid).or_insert(slot);
-            self.types.push(entity.entity_type);
-            if let Some(mob) = registered.get_mob() {
-                if has_game_event_listener(mob) {
-                    self.listeners.push(slot);
-                }
-                mob.collect_sub_entities(&mut self.parts);
-            }
-            let bounds = entity.bounding_box.load();
-            self.bounds.push(AtomicCell::new(bounds));
-            let range = Self::entity_range(&bounds);
-            self.ranges.push(range);
-            self.insert(slot, range);
+            self.index_slot(slot, registered);
         }
         self.registry = Arc::downgrade(registry);
+        self.epoch = current_epoch;
+        self.indexed_len = len;
     }
 
     fn entity_range(area: &BoundingBox) -> Option<CellRange> {
@@ -544,9 +612,16 @@ pub struct EntityIndex {
     inner: RwLock<Index>,
     players: RwLock<PlayerIndex>,
     pending_uuids: Mutex<FxHashSet<Uuid>>,
+    epoch: AtomicU64,
 }
 
 impl EntityIndex {
+    /// Marks the entity registry as having had removals or reorderings so the next
+    /// index sync performs a full rebuild instead of an incremental append.
+    pub fn bump_epoch(&self) {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
     /// Atomically reserves `uuid` if neither another pending registration nor `is_taken` owns it.
     pub fn try_claim_entity_uuid(
         &self,
@@ -569,18 +644,20 @@ impl EntityIndex {
     }
     /// Rebuilds the entity and player spatial indices once up front if either is stale.
     pub fn ensure_fresh(&self, entities: &Arc<Registry>, players: &Arc<PlayerRegistry>) {
+        let current_epoch = self.epoch.load(Ordering::Acquire);
         let entities_fresh = self
             .inner
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .matches(entities);
+            .matches(entities, current_epoch);
         if !entities_fresh {
             let mut index = self
                 .inner
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !index.matches(entities) {
-                index.rebuild(entities);
+            let current_epoch = self.epoch.load(Ordering::Acquire);
+            if !index.matches(entities, current_epoch) {
+                index.sync(entities, current_epoch);
             }
         }
         let players_fresh = self
@@ -620,11 +697,12 @@ impl EntityIndex {
     }
 
     fn with_index<T>(&self, registry: &Arc<Registry>, query: impl FnOnce(&Index) -> T) -> T {
+        let current_epoch = self.epoch.load(Ordering::Acquire);
         let index = self
             .inner
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if index.matches(registry) {
+        if index.matches(registry, current_epoch) {
             return query(&index);
         }
         drop(index);
@@ -632,8 +710,9 @@ impl EntityIndex {
             .inner
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !index.matches(registry) {
-            index.rebuild(registry);
+        let current_epoch = self.epoch.load(Ordering::Acquire);
+        if !index.matches(registry, current_epoch) {
+            index.sync(registry, current_epoch);
         }
         query(&index)
     }
@@ -831,8 +910,13 @@ impl EntityIndex {
         players: &Arc<PlayerRegistry>,
         uuid: Uuid,
     ) -> bool {
-        self.with_index(entities, |index| index.uuids.contains_key(&uuid))
-            || self.with_players(players, |index| index.uuids.contains_key(&uuid))
+        self.with_index(entities, |index| {
+            index.uuids.get(&uuid).is_some_and(|&slot| {
+                entities
+                    .get(slot)
+                    .is_some_and(|e| !e.get_entity().is_removed())
+            })
+        }) || self.with_players(players, |index| index.uuids.contains_key(&uuid))
     }
 
     pub fn by_id(&self, registry: &Arc<Registry>, id: i32) -> Option<Arc<dyn EntityBase>> {
@@ -1138,6 +1222,195 @@ mod tests {
         );
         source.level.shutdown().await;
         destination.level.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn incremental_append_updates_index_without_losing_prior_entries()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let world = world(&folder);
+        let first = CowEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(0.0, 64.0, 0.0),
+            &EntityType::COW,
+        ));
+        let second = CowEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(1.0, 64.0, 0.0),
+            &EntityType::COW,
+        ));
+        let area = BoundingBox::new(Vector3::new(-2.0, 63.0, -2.0), Vector3::new(3.0, 66.0, 2.0));
+        let players = world.players.load();
+
+        world.entities.store(Arc::new(vec![first.clone()]));
+        assert_eq!(ids(&world, &area), [first.get_entity().entity_id]);
+
+        // Append without bumping the epoch to exercise the incremental path.
+        world
+            .entities
+            .store(Arc::new(vec![first.clone(), second.clone()]));
+        assert_eq!(
+            ids(&world, &area),
+            [first.get_entity().entity_id, second.get_entity().entity_id]
+        );
+        assert!(
+            world
+                .get_entity_by_id(first.get_entity().entity_id)
+                .is_some()
+        );
+        assert!(
+            world
+                .get_entity_by_id(second.get_entity().entity_id)
+                .is_some()
+        );
+        assert!(
+            world
+                .get_entity_by_uuid(first.get_entity().entity_uuid)
+                .is_some()
+        );
+        assert!(
+            world
+                .get_entity_by_uuid(second.get_entity().entity_uuid)
+                .is_some()
+        );
+        assert!(world.entity_index.contains_uuid(
+            &world.entities.load(),
+            &players,
+            first.get_entity().entity_uuid,
+        ));
+        assert!(world.entity_index.contains_uuid(
+            &world.entities.load(),
+            &players,
+            second.get_entity().entity_uuid,
+        ));
+        let (epoch, indexed_len, first_slot, second_slot) = {
+            let guard = world
+                .entity_index
+                .inner
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                guard.epoch,
+                guard.indexed_len,
+                guard.slots.get(&first.get_entity().entity_id).copied(),
+                guard.slots.get(&second.get_entity().entity_id).copied(),
+            )
+        };
+        assert_eq!(epoch, 0);
+        assert_eq!(indexed_len, 2);
+        assert_eq!(first_slot, Some(0));
+        assert_eq!(second_slot, Some(1));
+
+        world.level.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bump_epoch_forces_full_rebuild_after_removal()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let world = world(&folder);
+        let first = CowEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(0.0, 64.0, 0.0),
+            &EntityType::COW,
+        ));
+        let second = CowEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(1.0, 64.0, 0.0),
+            &EntityType::COW,
+        ));
+        let third = CowEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(2.0, 64.0, 0.0),
+            &EntityType::COW,
+        ));
+        let area = BoundingBox::new(Vector3::new(-2.0, 63.0, -2.0), Vector3::new(4.0, 66.0, 2.0));
+        let players = world.players.load();
+
+        world
+            .entities
+            .store(Arc::new(vec![first.clone(), second.clone()]));
+        assert_eq!(
+            ids(&world, &area),
+            [first.get_entity().entity_id, second.get_entity().entity_id]
+        );
+
+        // Remove `first` and append `third` (same length), then bump epoch.
+        world
+            .entities
+            .store(Arc::new(vec![second.clone(), third.clone()]));
+        world.entity_index.bump_epoch();
+
+        assert_eq!(
+            ids(&world, &area),
+            [second.get_entity().entity_id, third.get_entity().entity_id]
+        );
+        assert!(
+            world
+                .get_entity_by_id(first.get_entity().entity_id)
+                .is_none()
+        );
+        assert!(
+            world
+                .get_entity_by_uuid(first.get_entity().entity_uuid)
+                .is_none()
+        );
+        assert!(!world.entity_index.contains_uuid(
+            &world.entities.load(),
+            &players,
+            first.get_entity().entity_uuid,
+        ));
+        assert!(world.entity_index.contains_uuid(
+            &world.entities.load(),
+            &players,
+            third.get_entity().entity_uuid,
+        ));
+        let (epoch, indexed_len) = {
+            let guard = world
+                .entity_index
+                .inner
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (guard.epoch, guard.indexed_len)
+        };
+        assert_eq!(epoch, 1);
+        assert_eq!(indexed_len, 2);
+
+        world.level.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn contains_uuid_ignores_removed_entities() -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let world = world(&folder);
+        let body = CowEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(0.0, 64.0, 0.0),
+            &EntityType::COW,
+        ));
+        let players = world.players.load();
+        world.entities.store(Arc::new(vec![body.clone()]));
+        let uuid = body.get_entity().entity_uuid;
+        assert!(world.entity_index.contains_uuid(
+            &world.entities.load(),
+            &players,
+            uuid,
+        ));
+
+        body.get_entity()
+            .removal_reason
+            .store(Some(crate::entity::RemovalReason::Discarded));
+        body.get_entity().removed.store(true, Ordering::Release);
+        assert!(!world.entity_index.contains_uuid(
+            &world.entities.load(),
+            &players,
+            uuid,
+        ));
+
+        world.level.shutdown().await;
         Ok(())
     }
 }

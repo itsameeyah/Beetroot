@@ -322,6 +322,16 @@ pub struct BeetrootSpawningConfig {
     pub ticks_per_monster_spawns: u64,
     /// Interval in ticks between passive animal spawn cycles.
     pub ticks_per_animal_spawns: u64,
+    /// Interval in ticks between ambient mob (bat) spawn cycles.
+    pub ticks_per_ambient_spawns: u64,
+    /// Interval in ticks between surface water creature spawn cycles.
+    pub ticks_per_water_spawns: u64,
+    /// Interval in ticks between ambient water mob (fish) spawn cycles.
+    pub ticks_per_water_ambient_spawns: u64,
+    /// Interval in ticks between underground water creature spawn cycles.
+    pub ticks_per_underground_water_spawns: u64,
+    /// Interval in ticks between axolotl spawn cycles.
+    pub ticks_per_axolotl_spawns: u64,
     /// Maximum number of chunks considered for spawning per tick.
     pub max_spawn_chunks_per_tick: usize,
     /// Per-category mob cap overrides.
@@ -334,6 +344,11 @@ impl Default for BeetrootSpawningConfig {
             per_player_mob_spawns: true,
             ticks_per_monster_spawns: 2,
             ticks_per_animal_spawns: 400,
+            ticks_per_ambient_spawns: 40,
+            ticks_per_water_spawns: 40,
+            ticks_per_water_ambient_spawns: 40,
+            ticks_per_underground_water_spawns: 40,
+            ticks_per_axolotl_spawns: 40,
             max_spawn_chunks_per_tick: 512,
             mob_caps: MobCapsConfig::default(),
         }
@@ -611,6 +626,31 @@ impl BeetrootConfig {
             out,
             "  ticks-per-animal-spawns: {}",
             self.spawning.ticks_per_animal_spawns
+        );
+        let _ = writeln!(
+            out,
+            "  ticks-per-ambient-spawns: {}",
+            self.spawning.ticks_per_ambient_spawns
+        );
+        let _ = writeln!(
+            out,
+            "  ticks-per-water-spawns: {}",
+            self.spawning.ticks_per_water_spawns
+        );
+        let _ = writeln!(
+            out,
+            "  ticks-per-water-ambient-spawns: {}",
+            self.spawning.ticks_per_water_ambient_spawns
+        );
+        let _ = writeln!(
+            out,
+            "  ticks-per-underground-water-spawns: {}",
+            self.spawning.ticks_per_underground_water_spawns
+        );
+        let _ = writeln!(
+            out,
+            "  ticks-per-axolotl-spawns: {}",
+            self.spawning.ticks_per_axolotl_spawns
         );
         let _ = writeln!(
             out,
@@ -970,6 +1010,26 @@ fn apply_spawning(
             cfg.ticks_per_animal_spawns =
                 parse_int(value, "spawning.ticks-per-animal-spawns", line_no)?;
         }
+        "ticks-per-ambient-spawns" => {
+            cfg.ticks_per_ambient_spawns =
+                parse_int(value, "spawning.ticks-per-ambient-spawns", line_no)?;
+        }
+        "ticks-per-water-spawns" => {
+            cfg.ticks_per_water_spawns =
+                parse_int(value, "spawning.ticks-per-water-spawns", line_no)?;
+        }
+        "ticks-per-water-ambient-spawns" => {
+            cfg.ticks_per_water_ambient_spawns =
+                parse_int(value, "spawning.ticks-per-water-ambient-spawns", line_no)?;
+        }
+        "ticks-per-underground-water-spawns" => {
+            cfg.ticks_per_underground_water_spawns =
+                parse_int(value, "spawning.ticks-per-underground-water-spawns", line_no)?;
+        }
+        "ticks-per-axolotl-spawns" => {
+            cfg.ticks_per_axolotl_spawns =
+                parse_int(value, "spawning.ticks-per-axolotl-spawns", line_no)?;
+        }
         "max-spawn-chunks-per-tick" => {
             cfg.max_spawn_chunks_per_tick =
                 parse_int(value, "spawning.max-spawn-chunks-per-tick", line_no)?;
@@ -1014,6 +1074,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines)]
     fn partial_override_and_unknown_keys() {
         let yaml = r#"
 # Custom overrides
@@ -1060,6 +1121,11 @@ spawning:
   per-player-mob-spawns: false
   ticks_per_monster_spawns: 4
   ticks-per-animal-spawns: 200
+  ticks_per_ambient_spawns: 20
+  ticks-per-water-spawns: 30
+  ticks_per_water_ambient_spawns: 50
+  ticks-per-underground-water-spawns: 60
+  ticks_per_axolotl_spawns: 80
   max-spawn-chunks-per-tick: 1024
   mob-caps:
     monster: 50
@@ -1113,10 +1179,20 @@ spawning:
         assert_eq!(default.entity_lod.crowd.full_max_players, 24);
         assert_eq!(default.entity_lod.crowd.half_max_players, 64);
         assert_eq!(default.entity_lod.crowd.crowd_interval_ticks, 16);
+        assert_eq!(default.spawning.ticks_per_ambient_spawns, 40);
+        assert_eq!(default.spawning.ticks_per_water_spawns, 40);
+        assert_eq!(default.spawning.ticks_per_water_ambient_spawns, 40);
+        assert_eq!(default.spawning.ticks_per_underground_water_spawns, 40);
+        assert_eq!(default.spawning.ticks_per_axolotl_spawns, 40);
         assert_eq!(default.spawning.max_spawn_chunks_per_tick, 512);
         assert!(!cfg.spawning.per_player_mob_spawns);
         assert_eq!(cfg.spawning.ticks_per_monster_spawns, 4);
         assert_eq!(cfg.spawning.ticks_per_animal_spawns, 200);
+        assert_eq!(cfg.spawning.ticks_per_ambient_spawns, 20);
+        assert_eq!(cfg.spawning.ticks_per_water_spawns, 30);
+        assert_eq!(cfg.spawning.ticks_per_water_ambient_spawns, 50);
+        assert_eq!(cfg.spawning.ticks_per_underground_water_spawns, 60);
+        assert_eq!(cfg.spawning.ticks_per_axolotl_spawns, 80);
         assert_eq!(cfg.spawning.max_spawn_chunks_per_tick, 1024);
         assert_eq!(cfg.spawning.mob_caps.monster, 50);
         assert_eq!(cfg.spawning.mob_caps.underground_water_creature, 4);
@@ -1233,6 +1309,11 @@ spawning:
             },
             spawning: super::BeetrootSpawningConfig {
                 ticks_per_monster_spawns: 5,
+                ticks_per_ambient_spawns: 25,
+                ticks_per_water_spawns: 35,
+                ticks_per_water_ambient_spawns: 45,
+                ticks_per_underground_water_spawns: 55,
+                ticks_per_axolotl_spawns: 65,
                 max_spawn_chunks_per_tick: 256,
                 mob_caps: super::MobCapsConfig {
                     monster: 20,

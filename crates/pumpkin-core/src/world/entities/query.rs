@@ -21,13 +21,20 @@ impl World {
     }
 
     pub(crate) fn get_entity_or_part(&self, id: i32) -> Option<Arc<dyn EntityBase>> {
-        self.get_entity_by_id(id)
-            .or_else(|| self.entity_index.part_by_id(&self.entities.load_full(), id))
+        self.get_entity_by_id(id).or_else(|| {
+            self.entity_index
+                .part_by_id(&self.entities.load_full(), id)
+                .filter(|e| !e.get_entity().is_removed())
+        })
     }
 
     /// Gets an entity by an entity id
     pub fn get_entity_by_id(&self, id: i32) -> Option<Arc<dyn EntityBase>> {
-        if let Some(entity) = self.entity_index.by_id(&self.entities.load_full(), id) {
+        if let Some(entity) = self
+            .entity_index
+            .by_id(&self.entities.load_full(), id)
+            .filter(|e| !e.get_entity().is_removed())
+        {
             entity_islands::check_reached(id);
             return Some(entity);
         }
@@ -55,6 +62,7 @@ impl World {
     pub fn get_all_at_box(&self, aabb: &BoundingBox) -> Vec<Arc<dyn EntityBase>> {
         self.entity_index
             .query(self.entities.load_full(), *aabb)
+            .filter(|e| !e.get_entity().is_removed())
             .chain(
                 self.entity_index
                     .query_players(self.players.load_full(), *aabb)
@@ -74,6 +82,9 @@ impl World {
         let entities = self.entities.load();
         self.entity_index
             .visit_entities_in_box(&entities, aabb, |entity| {
+                if entity.get_entity().is_removed() {
+                    return;
+                }
                 entity_islands::check_reached(entity.get_entity().entity_id);
                 f(entity.as_ref());
             });
@@ -91,6 +102,7 @@ impl World {
     pub fn get_entities_at_box(&self, aabb: &BoundingBox) -> Vec<Arc<dyn EntityBase>> {
         self.entity_index
             .query(self.entities.load_full(), *aabb)
+            .filter(|e| !e.get_entity().is_removed())
             .inspect(|entity| entity_islands::check_reached(entity.get_entity().entity_id))
             .collect()
     }
@@ -103,6 +115,7 @@ impl World {
     ) -> Vec<Arc<dyn EntityBase>> {
         self.entity_index
             .query_types(self.entities.load_full(), *aabb, matches)
+            .filter(|e| !e.get_entity().is_removed())
             .inspect(|entity| entity_islands::check_reached(entity.get_entity().entity_id))
             .collect()
     }
@@ -148,6 +161,7 @@ impl World {
     pub fn get_entity_by_uuid(&self, id: uuid::Uuid) -> Option<Arc<dyn EntityBase>> {
         self.entity_index
             .by_uuid(&self.entities.load_full(), id)
+            .filter(|e| !e.get_entity().is_removed())
             .inspect(|entity| entity_islands::check_reached(entity.get_entity().entity_id))
             .or_else(|| {
                 self.get_player_by_uuid(id)

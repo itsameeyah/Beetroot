@@ -299,11 +299,12 @@ enum PendingAsyncSpawn {
     Saved(Arc<dyn EntityBase>),
 }
 
-struct WorldTickGuard<'a>(&'a std::sync::atomic::AtomicBool);
+struct WorldTickGuard<'a>(&'a World);
 
 impl Drop for WorldTickGuard<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        self.0.in_world_tick.store(false, Ordering::Release);
+        self.0.flush_pending_entity_removals();
     }
 }
 
@@ -393,6 +394,8 @@ pub struct World {
     pub scoreboard: Arc<std::sync::Mutex<Scoreboard>>,
     /// Lock-free mirror of whether the shared `scoreboard` currently has any teams.
     scoreboard_has_teams: Arc<std::sync::atomic::AtomicBool>,
+    /// Lock-free mirror of whether the shared `scoreboard` currently tracks any score holders or teams.
+    scoreboard_has_entity_state: Arc<std::sync::atomic::AtomicBool>,
     /// Lock-free handle to the server's tracked scoreboard criteria, or `None` for detached worlds.
     tracked_criteria: Option<Arc<scoreboard::TrackedCriteria>>,
     /// The world's worldborder, defining the playable area and controlling its expansion or contraction.
@@ -415,6 +418,8 @@ pub struct World {
     synced_block_event_queue: std::sync::Mutex<RingSet<BlockEvent, FxBuildHasher>>,
     handling_tick: std::sync::atomic::AtomicBool,
     in_world_tick: std::sync::atomic::AtomicBool,
+    pending_entity_removals: std::sync::atomic::AtomicBool,
+    chunk_send_cursor: std::sync::atomic::AtomicUsize,
     pending_async_spawns: crossbeam::queue::SegQueue<PendingAsyncSpawn>,
     /// Block ticks of the running tick, for `will_block_tick_this_tick`.
     block_ticks_this_tick: std::sync::Mutex<BlockTicksThisTick>,
@@ -608,10 +613,12 @@ impl World {
         chunk_loading.send_change();
         drop(chunk_loading);
 
-        let scoreboard_has_teams = scoreboard
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .teams_signal();
+        let (scoreboard_has_teams, scoreboard_has_entity_state) = {
+            let board = scoreboard
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (board.teams_signal(), board.entity_state_signal())
+        };
 
         Self {
             uuid: Uuid::new_v4(),
@@ -628,6 +635,7 @@ impl World {
             island_schedule: std::sync::Mutex::default(),
             random: std::sync::Mutex::new(LegacyRand::from_seed(get_seed())),
             scoreboard_has_teams,
+            scoreboard_has_entity_state,
             tracked_criteria,
             scoreboard,
             worldborder: std::sync::Mutex::new(Worldborder::new(
@@ -649,6 +657,8 @@ impl World {
             synced_block_event_queue: std::sync::Mutex::new(RingSet::default()),
             handling_tick: std::sync::atomic::AtomicBool::new(false),
             in_world_tick: std::sync::atomic::AtomicBool::new(false),
+            pending_entity_removals: std::sync::atomic::AtomicBool::new(false),
+            chunk_send_cursor: std::sync::atomic::AtomicUsize::new(0),
             pending_async_spawns: crossbeam::queue::SegQueue::new(),
             block_ticks_this_tick: std::sync::Mutex::default(),
             unsent_block_changes: std::sync::Mutex::new(FxHashMap::default()),
@@ -1724,7 +1734,7 @@ impl World {
 
         self.drain_pending_async_spawns();
         self.in_world_tick.store(true, Ordering::Release);
-        let _in_world_tick_guard = WorldTickGuard(&self.in_world_tick);
+        let _in_world_tick_guard = WorldTickGuard(self);
 
         self.flush_block_updates();
         // Scan newly loaded chunks for POIs before the packets, so `/locate poi` finds them.
@@ -1792,10 +1802,52 @@ impl World {
         let player_count = players.len();
 
         let t_players = std::time::Instant::now();
-        let prepared_batches: Vec<Option<crate::net::chunk_sender::PreparedBatch>> = players
-            .par_iter()
-            .map(|player| player.prepare_chunk_batch_for_tick(self, server))
-            .collect();
+        let prepared_batches: Vec<Option<crate::net::chunk_sender::PreparedBatch>> =
+            if pumpkin_config::beetroot::get()
+                .networking
+                .max_chunk_send_mb_per_sec
+                > 0
+                && players.len() > 64
+            {
+                let budget_bytes = server.chunk_send_budget_bytes.load(Ordering::Relaxed);
+                let remaining_chunks = std::sync::atomic::AtomicIsize::new(if budget_bytes <= 0 {
+                    0
+                } else {
+                    isize::try_from((budget_bytes / 4096).clamp(64, 2048)).unwrap_or(2048)
+                });
+                let len = players.len();
+                let start = self
+                    .chunk_send_cursor
+                    .fetch_add((len / 8).max(1), Ordering::Relaxed)
+                    % len;
+                let tail: Vec<_> = players[start..]
+                    .par_iter()
+                    .map(|player| {
+                        player.prepare_chunk_batch_for_tick_budgeted(
+                            self,
+                            server,
+                            Some(&remaining_chunks),
+                        )
+                    })
+                    .collect();
+                let mut head: Vec<_> = players[..start]
+                    .par_iter()
+                    .map(|player| {
+                        player.prepare_chunk_batch_for_tick_budgeted(
+                            self,
+                            server,
+                            Some(&remaining_chunks),
+                        )
+                    })
+                    .collect();
+                head.extend(tail);
+                head
+            } else {
+                players
+                    .par_iter()
+                    .map(|player| player.prepare_chunk_batch_for_tick(self, server))
+                    .collect()
+            };
         crate::net::chunk_sender::ChunkSender::encode_unique_batch_misses(
             &prepared_batches,
             self,
@@ -1844,6 +1896,7 @@ impl World {
             }
         }
         let push_elapsed = t_push.elapsed();
+        self.flush_pending_entity_removals();
         let t_touch = std::time::Instant::now();
         // One player after another, before entities move, like vanilla `doTick` after the
         // level tick
@@ -2075,6 +2128,7 @@ impl World {
             }
         }
         self.order_tick_spawns();
+        self.flush_pending_entity_removals();
         let entity_elapsed = t_entities.elapsed();
 
         // Like vanilla `sendChanges`: before the next tick's packets
@@ -4438,6 +4492,13 @@ impl World {
         self.scoreboard_has_teams.load(Ordering::Acquire)
     }
 
+    /// Lock-free check for whether the shared scoreboard currently tracks any score holders or teams.
+    #[inline]
+    #[must_use]
+    pub fn scoreboard_has_entity_state(&self) -> bool {
+        self.scoreboard_has_entity_state.load(Ordering::Acquire)
+    }
+
     /// Lock-free check for whether the server's scoreboard tracks any statistic criterion.
     ///
     /// Detached worlds without a live `Server` return `true` to match previous behavior.
@@ -5327,6 +5388,7 @@ impl World {
             kept.append(&mut spawned);
             kept
         });
+        self.entity_index.bump_epoch();
     }
 
     /// Adds the riders a mob queued while being finalized (vanilla `addFreshEntityWithPassengers`).
@@ -5485,6 +5547,19 @@ impl World {
         self.remove_entity_with_reason(entity, RemovalReason::Discarded)
     }
 
+    fn flush_pending_entity_removals(&self) {
+        if self.pending_entity_removals.swap(false, Ordering::AcqRel) {
+            self.entities.rcu(|current_entities| {
+                current_entities
+                    .iter()
+                    .filter(|e| !e.get_entity().is_removed())
+                    .cloned()
+                    .collect::<Vec<_>>()
+            });
+            self.entity_index.bump_epoch();
+        }
+    }
+
     pub(crate) fn remove_entity_with_reason(
         &self,
         entity: &dyn EntityBase,
@@ -5520,15 +5595,23 @@ impl World {
 
         self.spawn_state.load().remove_entity(self, entity);
         self.entity_tracker.remove_entity(entity, self);
-        self.entities.rcu(|current_entities| {
-            let mut new_entities = (**current_entities).clone();
-            new_entities.retain(|e| e.get_entity().entity_id != base_entity.entity_id);
-            new_entities
-        });
+        if self.in_world_tick.load(Ordering::Acquire) {
+            self.pending_entity_removals.store(true, Ordering::Release);
+        } else {
+            self.entities.rcu(|current_entities| {
+                let mut new_entities = (**current_entities).clone();
+                new_entities.retain(|e| e.get_entity().entity_id != base_entity.entity_id);
+                new_entities
+            });
+            self.entity_index.bump_epoch();
+        }
         if let Some(mob) = entity.get_mob() {
             mob.get_mob_entity().finish_removal(mob);
         }
-        if reason.should_destroy() && entity.get_player().is_none() {
+        if reason.should_destroy()
+            && entity.get_player().is_none()
+            && self.scoreboard_has_entity_state()
+        {
             let name = entity.get_scoreboard_name();
             self.scoreboard
                 .lock()
@@ -5605,6 +5688,7 @@ impl World {
             });
             new_entities
         });
+        self.entity_index.bump_epoch();
 
         self.save_entities_by_chunk(&entities_to_remove, chunks_set.iter().copied(), true)
             .await;

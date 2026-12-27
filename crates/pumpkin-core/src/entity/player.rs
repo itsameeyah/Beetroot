@@ -3642,6 +3642,16 @@ impl Player {
         world: &Arc<World>,
         server: &Server,
     ) -> Option<crate::net::chunk_sender::PreparedBatch> {
+        self.prepare_chunk_batch_for_tick_budgeted(world, server, None)
+    }
+
+    #[must_use]
+    pub fn prepare_chunk_batch_for_tick_budgeted(
+        &self,
+        world: &World,
+        server: &Server,
+        remaining_chunks: Option<&std::sync::atomic::AtomicIsize>,
+    ) -> Option<crate::net::chunk_sender::PreparedBatch> {
         if self.client.spawn_pending() {
             return None;
         }
@@ -3666,6 +3676,7 @@ impl Player {
                 .java()
                 .is_some_and(crate::net::java::JavaClient::is_chunk_queue_congested)
             || chunk_budget.is_some_and(|budget| budget.load(Ordering::Relaxed) <= 0)
+            || remaining_chunks.is_some_and(|rem| rem.load(Ordering::Relaxed) <= 0)
         {
             return None;
         }
@@ -3678,7 +3689,12 @@ impl Player {
             ClientPlatform::SimulatedPlayer(_) => JavaMinecraftVersion::Unknown,
         };
         let view_distance = self.watched_section.load().view_distance;
-        sender.prepare_batch(&world.level, player_chunk, view_distance, epoch, version)
+        let batch = sender.prepare_batch(&world.level, player_chunk, view_distance, epoch, version);
+        if let (Some(rem), Some(batch)) = (remaining_chunks, batch.as_ref()) {
+            let count = isize::try_from(batch.chunks.len()).unwrap_or(isize::MAX);
+            rem.fetch_sub(count, Ordering::Relaxed);
+        }
+        batch
     }
 
     pub fn tick(&self, server: &Server) {
@@ -3912,13 +3928,16 @@ impl Player {
 
         if let Some(batch) = prepared_batch {
             match self.client.as_ref() {
-                ClientPlatform::Java(_) => {
-                    let mut batch = batch;
+                ClientPlatform::Java(_) => 'java_chunk_batch: {
                     let chunk_budget = (pumpkin_config::beetroot::get()
                         .networking
                         .max_chunk_send_mb_per_sec
                         > 0)
                         .then_some(&server.chunk_send_budget_bytes);
+                    if chunk_budget.is_some_and(|budget| budget.load(Ordering::Relaxed) <= 0) {
+                        break 'java_chunk_batch;
+                    }
+                    let mut batch = batch;
                     let cancelled = if server.plugin_manager.has_chunk_send_handlers()
                         && let Some(server_arc) = world.server.upgrade()
                     {

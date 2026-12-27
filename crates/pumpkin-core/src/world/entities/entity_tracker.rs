@@ -3,7 +3,7 @@ use std::sync::atomic::{
     AtomicBool, AtomicI64, AtomicU32,
     Ordering::{self, Relaxed},
 };
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard};
 
 use bytes::{BufMut, Bytes};
 use crossbeam::atomic::AtomicCell;
@@ -3198,18 +3198,22 @@ impl EntityTracker {
         if chunks.is_empty() {
             return;
         }
+        let to_update = self.collect_tracked_in_chunks(player, chunks.iter().copied());
+        if to_update.is_empty() {
+            return;
+        }
         let ready_set: FxHashSet<Vector2<i32>> = chunks.iter().copied().collect();
-        self.update_player_chunks_with_ready_set(player, &ready_set);
+        self.pair_ready_entities(player, &ready_set, to_update);
     }
 
-    fn update_player_chunks_with_ready_set(
+    fn collect_tracked_in_chunks(
         &self,
         player: &Arc<Player>,
-        ready_set: &FxHashSet<Vector2<i32>>,
-    ) {
+        chunks: impl IntoIterator<Item = Vector2<i32>>,
+    ) -> Vec<Arc<TrackedEntity>> {
         let entity_id = player.get_entity().entity_id;
         let mut to_update = Vec::new();
-        for &chunk in ready_set {
+        for chunk in chunks {
             let Some(ids) = self.chunk_entities.get(&chunk) else {
                 continue;
             };
@@ -3221,9 +3225,27 @@ impl EntityTracker {
                 }
             }
         }
+        to_update
+    }
+
+    fn update_player_chunks_with_ready_set(
+        &self,
+        player: &Arc<Player>,
+        ready_set: &FxHashSet<Vector2<i32>>,
+    ) {
+        let to_update = self.collect_tracked_in_chunks(player, ready_set.iter().copied());
         if to_update.is_empty() {
             return;
         }
+        self.pair_ready_entities(player, ready_set, to_update);
+    }
+
+    fn pair_ready_entities(
+        &self,
+        player: &Arc<Player>,
+        ready_set: &FxHashSet<Vector2<i32>>,
+        to_update: Vec<Arc<TrackedEntity>>,
+    ) {
         self.ensure_player_slot(player);
         let player_pos = player.get_entity().pos.load();
         let player_vd = get_view_distance(player).get() as i32;
@@ -3431,24 +3453,22 @@ impl EntityTracker {
                     .iter()
                     .all(|p| p.tracker_slot.load(Relaxed) != usize::MAX);
                 if all_slotted {
-                    // Snapshot compact viewer bitsets (~128 B/player at 1,000 players) and drop
-                    // all `seen_by` locks before the parallel viewer gather so membership checks
-                    // stay lock-free and L2-cache resident.
-                    let bit_updates: Vec<(&PlayerTickUpdate, Vec<u64>)> = updates
-                        .iter()
-                        .map(|upd| {
-                            let bits = upd
-                                .tracked
-                                .seen_by
-                                .read()
-                                .unwrap_or_else(PoisonError::into_inner)
-                                .bits
-                                .clone();
-                            (upd, bits)
-                        })
-                        .collect();
+                    // Hold `seen_by` read guards across the parallel viewer gather to avoid
+                    // cloning every moving player's viewer bitset each tick.
+                    let bit_updates: Vec<(&PlayerTickUpdate, RwLockReadGuard<'_, ViewerSet>)> =
+                        updates
+                            .iter()
+                            .map(|upd| {
+                                let guard = upd
+                                    .tracked
+                                    .seen_by
+                                    .read()
+                                    .unwrap_or_else(PoisonError::into_inner);
+                                (upd, guard)
+                            })
+                            .collect();
 
-                    players.par_iter().for_each(|viewer| {
+                    players.par_iter().for_each_init(Vec::new, |dists, viewer| {
                         let Some(java) = viewer.client.java() else {
                             return;
                         };
@@ -3463,16 +3483,17 @@ impl EntityTracker {
                         let viewer_slot = viewer.tracker_slot.load(Relaxed);
                         let (crowd_full_cutoff_sq, crowd_half_cutoff_sq) =
                             if crowd_lod_enabled && bit_updates.len() > crowd_lod.full_max_players {
-                                let mut dists = Vec::with_capacity(bit_updates.len());
-                                for (upd, bits) in &bit_updates {
-                                    if bitset_has(bits, viewer_slot) {
+                                dists.clear();
+                                dists.reserve(bit_updates.len());
+                                for (upd, guard) in &bit_updates {
+                                    if bitset_has(&guard.bits, viewer_slot) {
                                         let dx = viewer_pos.x - upd.pos.x;
                                         let dz = viewer_pos.z - upd.pos.z;
                                         dists.push(dx.mul_add(dx, dz * dz));
                                     }
                                 }
                                 Self::compute_crowd_cutoffs(
-                                    &mut dists,
+                                    dists,
                                     crowd_lod.full_max_players,
                                     crowd_lod.half_max_players,
                                 )
@@ -3482,8 +3503,8 @@ impl EntityTracker {
                         let threshold = java.compression_threshold();
                         let can_batch = !java.has_packet_sent_handlers();
                         let mut buf: Vec<u8> = Vec::new();
-                        for (upd, bits) in &bit_updates {
-                            if !bitset_has(bits, viewer_slot) {
+                        for (upd, guard) in &bit_updates {
+                            if !bitset_has(&guard.bits, viewer_slot) {
                                 continue;
                             }
                             let Some(batch) = Self::select_player_tick_batch(
@@ -3510,6 +3531,7 @@ impl EntityTracker {
                             let _ = java.try_enqueue_pre_framed_batch(Bytes::from(buf));
                         }
                     });
+                    drop(bit_updates);
                 } else {
                     let locked_updates: Vec<_> = updates
                         .iter()
@@ -3523,7 +3545,7 @@ impl EntityTracker {
                         })
                         .collect();
 
-                    players.par_iter().for_each(|viewer| {
+                    players.par_iter().for_each_init(Vec::new, |dists, viewer| {
                         let Some(java) = viewer.client.java() else {
                             return;
                         };
@@ -3540,7 +3562,8 @@ impl EntityTracker {
                         let (crowd_full_cutoff_sq, crowd_half_cutoff_sq) = if crowd_lod_enabled
                             && locked_updates.len() > crowd_lod.full_max_players
                         {
-                            let mut dists = Vec::with_capacity(locked_updates.len());
+                            dists.clear();
+                            dists.reserve(locked_updates.len());
                             for (upd, seen_guard) in &locked_updates {
                                 let seen = if viewer_slot == usize::MAX {
                                     seen_guard.map.contains_key(&viewer_id)
@@ -3554,7 +3577,7 @@ impl EntityTracker {
                                 }
                             }
                             Self::compute_crowd_cutoffs(
-                                &mut dists,
+                                dists,
                                 crowd_lod.full_max_players,
                                 crowd_lod.half_max_players,
                             )
@@ -3796,17 +3819,17 @@ mod tests {
     fn lod_tier_due_staggers_across_players_without_parity_deadlock() {
         // With base_interval=2 and half=4 (stride=2), both even and odd entity IDs fire every 4 ticks.
         for entity_id in [0, 1, 2, 3, -1] {
-            let half_hits: Vec<i64> = (0..8)
+            let half_hits = (0..8)
                 .map(|step| step * 2)
                 .filter(|&age| lod_tier_due(age, entity_id, 2, 4))
-                .collect();
-            assert_eq!(half_hits.len(), 4, "entity_id={entity_id}");
+                .count();
+            assert_eq!(half_hits, 4, "entity_id={entity_id}");
 
-            let quarter_hits: Vec<i64> = (0..8)
+            let quarter_hits = (0..8)
                 .map(|step| step * 2)
                 .filter(|&age| lod_tier_due(age, entity_id, 2, 8))
-                .collect();
-            assert_eq!(quarter_hits.len(), 2, "entity_id={entity_id}");
+                .count();
+            assert_eq!(quarter_hits, 2, "entity_id={entity_id}");
         }
         // Degenerate zero or smaller tier intervals clamp to base_interval without panicking.
         assert!(lod_tier_due(0, 1, 2, 0));

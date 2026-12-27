@@ -5826,6 +5826,7 @@ impl Entity {
             new_entities.retain(|e| e.get_entity().entity_id != self.entity_id);
             new_entities
         });
+        source_world.entity_index.bump_epoch();
         if let Some(mob) = old_arc.get_mob() {
             mob.get_mob_entity().finish_removal(mob);
         }
