@@ -2505,18 +2505,36 @@ impl LivingEntity {
         entity_bb: &BoundingBox,
         has_teams: bool,
     ) {
+        let max_cramming = match world.get_game_rule(&GameRule::MaxEntityCramming) {
+            GameRuleValue::Int(value) => value,
+            GameRuleValue::Bool(_) => 0,
+        };
+        let max_collisions = pumpkin_config::beetroot::get()
+            .entity_tick
+            .max_entity_collisions;
+        let query_limit = if !has_teams && max_collisions > 0 {
+            let cramming_need = usize::try_from(max_cramming.max(0)).unwrap_or(0);
+            let need = max_collisions.max(cramming_need);
+            // Leave headroom for self, passengers, spectators, non-pushable, and removed entities.
+            need.saturating_add(16)
+        } else {
+            usize::MAX
+        };
+
         let mut own_team: Option<Option<crate::world::scoreboard::Team>> = None;
         let entities = world.entities.load();
         let players = world.players.load();
-        world.entity_index.with_intersecting_all(
+        world.entity_index.with_intersecting_push_capped(
             &entities,
             &players,
             entity_bb,
+            query_limit,
             |entity_slots, mut parts, player_slots| {
                 let mut keep = |entity: &dyn EntityBase| {
                     let entity_ref = entity.get_entity();
                     crate::world::entity_islands::check_reached(entity_ref.entity_id);
                     if entity_ref.entity_id == self.entity.entity_id
+                        || entity_ref.is_removed()
                         || entity.is_spectator()
                         || !entity.is_pushable()
                     {
@@ -2541,10 +2559,6 @@ impl LivingEntity {
                 }
 
                 // Entity cramming check
-                let max_cramming = match world.get_game_rule(&GameRule::MaxEntityCramming) {
-                    GameRuleValue::Int(value) => value,
-                    GameRuleValue::Bool(_) => 0,
-                };
                 if max_cramming > 0
                     && pushable_len as i64 > max_cramming - 1
                     && rand::random::<u32>().is_multiple_of(4)
@@ -2563,9 +2577,6 @@ impl LivingEntity {
                     }
                 }
 
-                let max_collisions = pumpkin_config::beetroot::get()
-                    .entity_tick
-                    .max_entity_collisions;
                 let mut collisions = 0usize;
                 for entity in entity_slots.iter().filter_map(|&slot| entities.get(slot)) {
                     if max_collisions > 0 && collisions >= max_collisions {

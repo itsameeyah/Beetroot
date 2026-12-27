@@ -15,9 +15,9 @@ type Registry = Vec<Arc<dyn EntityBase>>;
 type PlayerRegistry = Vec<Arc<Player>>;
 type Cell = [i32; 3];
 
-// Chunk-column cell size minimizes entity cell-boundary write-lock acquisitions during ticking
-// and keeps 16-40 block spatial queries to compact cell ranges.
-const ENTITY_CELL_SIZE: f64 = 16.0;
+// 8-block cells reduce contention and cluster sizes in dense mob pens while keeping
+// 16-40 block spatial queries to compact cell ranges.
+const ENTITY_CELL_SIZE: f64 = 8.0;
 // Smaller cells keep clustered players spread across buckets during push queries.
 const PLAYER_CELL_SIZE: f64 = 4.0;
 // This limits index allocation, not entity size or query coverage.
@@ -71,6 +71,37 @@ fn remove_unordered(bucket: &mut Vec<usize>, slot: usize) {
     if let Some(pos) = bucket.iter().position(|&member| member == slot) {
         bucket.swap_remove(pos);
     }
+}
+
+fn is_non_pushable_clutter(entity_type: &'static EntityType) -> bool {
+    entity_type == &EntityType::ITEM
+        || entity_type == &EntityType::EXPERIENCE_ORB
+        || entity_type == &EntityType::ARROW
+        || entity_type == &EntityType::SPECTRAL_ARROW
+        || entity_type == &EntityType::TRIDENT
+}
+
+fn push_unique_slot(
+    slots: &mut Vec<usize>,
+    seen: &mut Option<FxHashSet<usize>>,
+    slot: usize,
+    need_dedup: bool,
+    limit: usize,
+) -> bool {
+    if need_dedup {
+        if slots.len() <= 32 {
+            if slots.contains(&slot) {
+                return false;
+            }
+        } else {
+            let set = seen.get_or_insert_with(|| slots.iter().copied().collect());
+            if !set.insert(slot) {
+                return false;
+            }
+        }
+    }
+    slots.push(slot);
+    slots.len() >= limit
 }
 
 fn update_cell_membership(
@@ -297,6 +328,74 @@ impl Index {
         slots.retain(|&slot| self.intersects(slot, area));
     }
 
+    /// Collects up to `limit` distinct non-clutter slots whose bounds intersect `area`,
+    /// stopping immediately once `limit` is reached without sorting.
+    fn collect_intersecting_push_slots(
+        &self,
+        area: &BoundingBox,
+        limit: usize,
+        slots: &mut Vec<usize>,
+    ) {
+        slots.clear();
+        if limit == 0 {
+            return;
+        }
+        let Some(range) = CellRange::of(area, ENTITY_CELL_SIZE) else {
+            for slot in 0..self.types.len() {
+                if !is_non_pushable_clutter(self.types[slot]) && self.intersects(slot, area) {
+                    slots.push(slot);
+                    if slots.len() >= limit {
+                        return;
+                    }
+                }
+            }
+            return;
+        };
+        let mut has_oversized = false;
+        for &slot in &self.oversized {
+            if !is_non_pushable_clutter(self.types[slot]) && self.intersects(slot, area) {
+                has_oversized = true;
+                slots.push(slot);
+                if slots.len() >= limit {
+                    return;
+                }
+            }
+        }
+        let mut cell_hits = 0usize;
+        let mut seen: Option<FxHashSet<usize>> = None;
+        if range.count() <= self.cells.len() as u64 {
+            for cell in range.cells() {
+                if let Some(members) = self.cells.get(&cell) {
+                    cell_hits += 1;
+                    let need_dedup = cell_hits > 1 || has_oversized;
+                    for &slot in members {
+                        if !is_non_pushable_clutter(self.types[slot])
+                            && self.intersects(slot, area)
+                            && push_unique_slot(slots, &mut seen, slot, need_dedup, limit)
+                        {
+                            return;
+                        }
+                    }
+                }
+            }
+        } else {
+            for (&cell, members) in &self.cells {
+                if range.contains(cell) {
+                    cell_hits += 1;
+                    let need_dedup = cell_hits > 1 || has_oversized;
+                    for &slot in members {
+                        if !is_non_pushable_clutter(self.types[slot])
+                            && self.intersects(slot, area)
+                            && push_unique_slot(slots, &mut seen, slot, need_dedup, limit)
+                        {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Collects slots in registry order whose type passes `matches` and whose cells touch `area`.
     fn collect_candidates(
         &self,
@@ -459,6 +558,72 @@ impl PlayerIndex {
     fn collect_intersecting_slots(&self, area: &BoundingBox, slots: &mut Vec<usize>) {
         self.collect_candidates(area, slots);
         slots.retain(|&slot| self.intersects(slot, area));
+    }
+
+    /// Collects up to `limit` distinct player slots whose bounds intersect `area`,
+    /// stopping immediately once `limit` is reached without sorting.
+    fn collect_intersecting_push_slots(
+        &self,
+        area: &BoundingBox,
+        limit: usize,
+        slots: &mut Vec<usize>,
+    ) {
+        slots.clear();
+        if limit == 0 {
+            return;
+        }
+        let Some(range) = CellRange::of(area, PLAYER_CELL_SIZE) else {
+            for slot in 0..self.bounds.len() {
+                if self.intersects(slot, area) {
+                    slots.push(slot);
+                    if slots.len() >= limit {
+                        return;
+                    }
+                }
+            }
+            return;
+        };
+        let mut has_oversized = false;
+        for &slot in &self.oversized {
+            if self.intersects(slot, area) {
+                has_oversized = true;
+                slots.push(slot);
+                if slots.len() >= limit {
+                    return;
+                }
+            }
+        }
+        let mut cell_hits = 0usize;
+        let mut seen: Option<FxHashSet<usize>> = None;
+        if range.count() <= self.cells.len() as u64 {
+            for cell in range.cells() {
+                if let Some(members) = self.cells.get(&cell) {
+                    cell_hits += 1;
+                    let need_dedup = cell_hits > 1 || has_oversized;
+                    for &slot in members {
+                        if self.intersects(slot, area)
+                            && push_unique_slot(slots, &mut seen, slot, need_dedup, limit)
+                        {
+                            return;
+                        }
+                    }
+                }
+            }
+        } else {
+            for (&cell, members) in &self.cells {
+                if range.contains(cell) {
+                    cell_hits += 1;
+                    let need_dedup = cell_hits > 1 || has_oversized;
+                    for &slot in members {
+                        if self.intersects(slot, area)
+                            && push_unique_slot(slots, &mut seen, slot, need_dedup, limit)
+                        {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn collect_candidates(&self, area: &BoundingBox, slots: &mut Vec<usize>) {
@@ -872,6 +1037,47 @@ impl EntityIndex {
         f(&mut entity_slots, parts, &mut player_slots)
     }
 
+    /// Runs `f` with up to `limit` intersecting non-clutter non-player entity slots, multipart
+    /// sub-entities, and player slots after releasing all index locks.
+    ///
+    /// When `limit == usize::MAX`, falls back to [`Self::with_intersecting_all`].
+    pub(crate) fn with_intersecting_push_capped<R>(
+        &self,
+        entities: &Arc<Registry>,
+        players: &Arc<PlayerRegistry>,
+        area: &BoundingBox,
+        limit: usize,
+        f: impl FnOnce(&mut Vec<usize>, Vec<Arc<dyn EntityBase>>, &mut Vec<usize>) -> R,
+    ) -> R {
+        if limit == usize::MAX {
+            return self.with_intersecting_all(entities, players, area, f);
+        }
+        let mut entity_slots = SlotGuard::take(&ENTITY_SLOTS);
+        let mut player_slots = SlotGuard::take(&PLAYER_SLOTS);
+        let parts = self.with_index(entities, |index| {
+            index.collect_intersecting_push_slots(area, limit, &mut entity_slots);
+            if index.parts.is_empty() || entity_slots.len() >= limit {
+                Vec::new()
+            } else {
+                let remaining = limit - entity_slots.len();
+                index
+                    .parts
+                    .iter()
+                    .filter_map(Weak::upgrade)
+                    .filter(|part| part.get_entity().bounding_box.load().intersects(area))
+                    .take(remaining)
+                    .collect()
+            }
+        });
+        let remaining = limit.saturating_sub(entity_slots.len().saturating_add(parts.len()));
+        if remaining > 0 {
+            self.with_players(players, |index| {
+                index.collect_intersecting_push_slots(area, remaining, &mut player_slots);
+            });
+        }
+        f(&mut entity_slots, parts, &mut player_slots)
+    }
+
     pub fn query_players(
         &self,
         registry: Arc<PlayerRegistry>,
@@ -1022,16 +1228,16 @@ mod tests {
     }
 
     #[test]
-    fn cell_size_16_keeps_queries_compact_and_marks_huge_bounds_oversized() {
-        // A 40-block box around the origin spans at most 4x4x4 = 64 cells at ENTITY_CELL_SIZE = 16.0.
+    fn cell_size_8_keeps_queries_compact_and_marks_huge_bounds_oversized() {
+        // A 40-block box around the origin spans at most 6x6x6 = 216 cells at ENTITY_CELL_SIZE = 8.0.
         let query = BoundingBox::new(
             Vector3::new(-20.0, 44.0, -20.0),
             Vector3::new(20.0, 84.0, 20.0),
         );
         let range = CellRange::of(&query, ENTITY_CELL_SIZE);
-        assert!(range.is_some_and(|r| r.count() <= 64));
+        assert!(range.is_some_and(|r| r.count() <= 216));
 
-        // A 220x1x220 interaction box spans 210 cells and must route to `oversized`.
+        // A 220x1x220 interaction box spans 784 cells and must route to `oversized`.
         let wide = BoundingBox::new(
             Vector3::new(-10.0, 64.0, -110.0),
             Vector3::new(210.0, 65.0, 110.0),
@@ -1044,7 +1250,7 @@ mod tests {
     fn player_cell_size_4_splits_clustered_players() {
         let a = BoundingBox::new(Vector3::new(0.2, 64.0, 0.2), Vector3::new(0.8, 65.8, 0.8));
         let b = BoundingBox::new(Vector3::new(4.2, 64.0, 0.2), Vector3::new(4.8, 65.8, 0.8));
-        // Players 4 blocks apart share one 16x16x16 entity cell, but land in distinct 4x4x4 player cells.
+        // Players 4 blocks apart share one 8x8x8 entity cell, but land in distinct 4x4x4 player cells.
         assert!(Index::entity_range(&a) == Index::entity_range(&b));
         let player_a = PlayerIndex::player_range(&a);
         let player_b = PlayerIndex::player_range(&b);
@@ -1409,6 +1615,52 @@ mod tests {
             &players,
             uuid,
         ));
+
+        world.level.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn push_capped_limits_and_deduplicates_overlapping_entities()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let world = world(&folder);
+        // Place non-pushable clutter first so the capped query proves it is skipped.
+        let mut list: Vec<Arc<dyn EntityBase>> = Vec::with_capacity(80);
+        for _ in 0..20 {
+            let item_entity =
+                Entity::new(world.clone(), Vector3::new(8.0, 64.0, 0.0), &EntityType::ITEM);
+            list.push(Arc::new(item_entity));
+        }
+        // Place entities straddling a cell boundary (x = 8.0) so they occupy multiple cells.
+        for i in 0..60 {
+            let cow = CowEntity::new(Entity::new(
+                world.clone(),
+                Vector3::new(8.0 + (f64::from(i) * 0.001), 64.0, 0.0),
+                &EntityType::COW,
+            ));
+            list.push(cow);
+        }
+        let entities = Arc::new(list);
+        world.entities.store(entities.clone());
+        let players = world.players.load();
+        let area = BoundingBox::new(Vector3::new(7.0, 63.0, -1.0), Vector3::new(9.0, 66.0, 1.0));
+
+        let limit = 40;
+        let (found_len, unique_len, has_clutter) = world
+            .entity_index
+            .with_intersecting_push_capped(&entities, &players, &area, limit, |slots, parts, ps| {
+                let seen: FxHashSet<usize> = slots.iter().copied().collect();
+                let clutter = slots
+                    .iter()
+                    .any(|&slot| entities[slot].get_entity().entity_type == &EntityType::ITEM);
+                assert!(parts.is_empty());
+                assert!(ps.is_empty());
+                (slots.len(), seen.len(), clutter)
+            });
+        assert_eq!(found_len, limit);
+        assert_eq!(unique_len, limit);
+        assert!(!has_clutter);
 
         world.level.shutdown().await;
         Ok(())

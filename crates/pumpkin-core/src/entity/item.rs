@@ -274,7 +274,9 @@ impl ItemEntity {
                 .load()
                 .expand(MERGE_DISTANCE, 0.0, MERGE_DISTANCE);
         let world = self.entity.world.load();
-        for other in world.get_entities_at_box(&bounding_box) {
+        for other in world.get_entities_of_type_at_box(&bounding_box, |entity_type| {
+            entity_type == &EntityType::ITEM
+        }) {
             let Some(item) = other.get_item_entity() else {
                 continue;
             };
