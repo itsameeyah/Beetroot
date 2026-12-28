@@ -54,7 +54,7 @@ Tested with 100% of bots connected over encrypted SVC v21 UDP and **50–150 sim
 | **`27_voice_cluster_1000`** *(100 talkers)* | **20.00** | **16.8 ms** | 1,000 / 1,000 | 3.79M | `108.3 + 10.0` = **118.3 MB/s** | 2.54 GB |
 | **`28_voice_teams_1000`** *(150 talkers)* | **20.00** | **16.4 ms** | 1,000 / 1,000 | 8.74M | `31.5 + 24.0` = **55.5 MB/s** | 2.41 GB |
 
-Full 29-scenario results and optimization history live in [PLAN.md](./PLAN.md).
+Across the full 29-scenario remote benchmark suite (including 100-town spread worlds, join storms, chunk-border flying, and 5,000 crammed mobs), Beetroot locks `20.00 TPS` on all 29 scenarios.
 
 ---
 
@@ -123,7 +123,6 @@ The binary outputs to `target/release/pumpkin` (or `target/debug/pumpkin`).
 
 ---
 
-## Roadmap & Credit
+## Credit
 
-- Full optimization log, 29-scenario benchmark tables, and upcoming stretch goals (including a modified Flashback client fork with dynamic camera-based chunk streaming) are tracked in [PLAN.md](./PLAN.md).
 - Forked from [**Pumpkin-MC/Pumpkin**](https://github.com/Pumpkin-MC/Pumpkin) and licensed under **GPLv3**. Huge credit to the Pumpkin team and contributors for the underlying Rust server engine.

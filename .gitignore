@@ -166,5 +166,6 @@ minecraft-sources*/
 gametestserver/
 report.xml
 
-# Local personal agent guide (not committed publicly)
+# Local personal agent notes & roadmap (not committed publicly)
 /AGENTS.md
+/PLAN.md
