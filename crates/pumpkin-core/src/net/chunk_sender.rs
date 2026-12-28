@@ -738,6 +738,10 @@ impl ChunkSender {
             return;
         }
 
+        let recording = crate::replay::is_any_recording();
+        let replay_server = recording.then(|| world.server.upgrade()).flatten();
+        let dim_name = world.dimension.minecraft_name;
+
         to_encode.par_iter().for_each(|(candidate, batch)| {
             if let Some(encoded) = Self::encode_chunk_data(
                 candidate,
@@ -745,6 +749,15 @@ impl ChunkSender {
                 batch.biome_zoom_seed,
                 batch.has_skylight,
             ) {
+                if let Some(ref server) = replay_server {
+                    let lit = candidate.chunk.light_populated.load(Ordering::Acquire);
+                    server.replay_manager.record_encoded_chunk(
+                        dim_name,
+                        encoded.position,
+                        lit,
+                        encoded.payload.clone(),
+                    );
+                }
                 cache.insert(encoded.position, encoded);
             }
         });

@@ -78,7 +78,8 @@ md5.workspace = true
 hmac.workspace = true
 sha2.workspace = true
 
-# built-in simple voice chat
+# built-in simple voice chat & flashback voice replay decoding
+kodecs-opus = "0.2.0"
 ring = "0.17"
 socket2 = "0.6"
 
@@ -114,6 +115,7 @@ png = { version = "0.18.1", default-features = false }
 indexmap.workspace = true
 ringmap.workspace = true
 xxhash-rust.workspace = true
+zip.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }

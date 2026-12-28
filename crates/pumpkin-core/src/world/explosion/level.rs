@@ -91,18 +91,20 @@ impl World {
         };
         let particle = explosion.particle();
         let sound = IdOr::<SoundEvent>::Id(explosion.sound() as u16);
+        let explosion_packet = CExplosion::new(
+            position,
+            power,
+            block_count as i32,
+            None,
+            VarInt(particle as i32),
+            sound,
+        );
+        self.record_replay_packet(&explosion_packet);
         for player in self.players.load().iter() {
             if player.position().squared_distance_to_vec(&position) > 4096.0 {
                 continue;
             }
-            player.try_send_client_packet(&CExplosion::new(
-                position,
-                power,
-                block_count as i32,
-                None,
-                VarInt(particle as i32),
-                sound.clone(),
-            ));
+            player.try_send_client_packet(&explosion_packet);
         }
     }
 }

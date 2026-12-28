@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use pumpkin_config::beetroot::BeetrootVoiceChatConfig;
+use pumpkin_config::voicechat::VoiceChatConfig;
 use pumpkin_util::text::TextComponent;
 use socket2::{Domain, Protocol, Socket, Type};
 use subtle::ConstantTimeEq;
@@ -195,14 +195,14 @@ fn worker_loop(
         };
         crate::server::metrics::record_rx_bytes(len);
 
-        let cfg = pumpkin_config::beetroot::get();
+        let cfg = pumpkin_config::voicechat::get();
         handle_datagram(
             socket,
             &recv_buf[..len],
             src_addr,
             voice_server,
             server,
-            &cfg.voice_chat,
+            &cfg,
             &mut scratch,
         );
     }
@@ -214,7 +214,7 @@ fn handle_datagram(
     src_addr: SocketAddr,
     voice_server: &Arc<VoiceServer>,
     server: &Arc<Server>,
-    cfg: &BeetrootVoiceChatConfig,
+    cfg: &VoiceChatConfig,
     scratch: &mut WorkerScratch,
 ) {
     if !cfg.enabled {
@@ -299,6 +299,7 @@ fn handle_datagram(
             handle_mic(
                 socket,
                 state,
+                server,
                 &conn,
                 &data,
                 sequence_number,
@@ -431,15 +432,54 @@ fn handle_ping(
     );
 }
 
+fn record_mic_for_replay(
+    server: &Server,
+    cfg: &VoiceChatConfig,
+    sender_entry: &VoicePlayerEntry,
+    sender_uuid: Uuid,
+    sender_group_type: Option<GroupType>,
+    opus_data: &[u8],
+    whispering: bool,
+) {
+    let (base_distance, _) = voice_distances(cfg, whispering);
+    #[expect(clippy::cast_possible_truncation)]
+    let distance = base_distance as f32;
+    let kind = if sender_entry.is_spectator {
+        crate::replay::format::VoiceSoundKind::Locational {
+            x: sender_entry.eye_pos[0],
+            y: sender_entry.eye_pos[1],
+            z: sender_entry.eye_pos[2],
+            distance,
+        }
+    } else if matches!(
+        sender_group_type,
+        Some(GroupType::Normal | GroupType::Isolated)
+    ) {
+        crate::replay::format::VoiceSoundKind::Static
+    } else {
+        crate::replay::format::VoiceSoundKind::Entity {
+            whispering,
+            distance,
+        }
+    };
+    server.replay_manager.record_voice_frame(
+        sender_entry.dimension_name,
+        sender_uuid,
+        opus_data,
+        kind,
+    );
+}
+
 #[expect(clippy::too_many_arguments)]
 fn handle_mic(
     socket: &UdpSocket,
     state: &VoiceState,
+    server: &Server,
     conn: &VoiceConnection,
     opus_data: &[u8],
     sequence_number: i64,
     whispering: bool,
-    cfg: &BeetrootVoiceChatConfig,
+    cfg: &VoiceChatConfig,
     scratch: &mut WorkerScratch,
 ) {
     if !conn.connected.load(Ordering::Acquire) {
@@ -462,6 +502,19 @@ fn handle_mic(
     };
     if !sender_entry.can_speak {
         return;
+    }
+
+    let sender_group_type = sender_group.and_then(|gid| state.groups.get(&gid).map(|g| g.group_type));
+    if crate::replay::is_any_recording() {
+        record_mic_for_replay(
+            server,
+            cfg,
+            sender_entry,
+            sender_uuid,
+            sender_group_type,
+            opus_data,
+            whispering,
+        );
     }
 
     if sender_entry.is_spectator
@@ -529,7 +582,7 @@ fn route_spectator_audio(
     opus_data: &[u8],
     sequence_number: i64,
     whispering: bool,
-    cfg: &BeetrootVoiceChatConfig,
+    cfg: &VoiceChatConfig,
     scratch: &mut WorkerScratch,
 ) -> bool {
     if cfg.spectator_player_possession
@@ -643,7 +696,7 @@ fn route_proximity_audio(
     whispering: bool,
     exclude_open_group: Option<Uuid>,
     spectators_only: bool,
-    cfg: &BeetrootVoiceChatConfig,
+    cfg: &VoiceChatConfig,
     scratch: &mut WorkerScratch,
 ) {
     let (base_distance, broadcast_dist) = voice_distances(cfg, whispering);
@@ -730,7 +783,7 @@ fn collect_proximity_recipients(
 }
 
 fn apply_crowd_scaling(
-    cfg: &BeetrootVoiceChatConfig,
+    cfg: &VoiceChatConfig,
     base_distance: f64,
     recipients: &mut Vec<(Arc<VoiceConnection>, f64)>,
 ) -> f32 {
@@ -794,7 +847,7 @@ fn listener_connection(
     Some(conn.clone())
 }
 
-const fn voice_distances(cfg: &BeetrootVoiceChatConfig, whispering: bool) -> (f64, f64) {
+const fn voice_distances(cfg: &VoiceChatConfig, whispering: bool) -> (f64, f64) {
     if whispering {
         (cfg.whisper_distance, cfg.whisper_distance)
     } else {

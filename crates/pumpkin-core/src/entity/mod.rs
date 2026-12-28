@@ -5241,6 +5241,7 @@ impl Entity {
                 player.try_send_client_packet(packet);
             }
         } else {
+            world.record_replay_packet(packet);
             let players = world.players.load();
             let chunk_pos = self.chunk_pos.load();
             World::broadcast_java_players(

@@ -55,6 +55,7 @@ impl World {
         let be_packet = SText::new(message.clone().get_text(), sender_name.clone().get_text());
         let je_packet =
             CDisguisedChatMessage::new(message, (chat_type + 1).into(), sender_name, target_name);
+        self.record_replay_packet(&je_packet);
 
         let players = self.players.load();
         let credits = self.players_in_credits.load();
@@ -81,6 +82,12 @@ impl World {
             sender_name,
             target_name,
         );
+        if crate::replay::is_any_recording() {
+            let content = message.decorated_content();
+            let disguised =
+                CDisguisedChatMessage::new(&content, chat_type, sender_name, target_name);
+            self.record_replay_packet(&disguised);
+        }
     }
 
     pub(crate) fn send_chat_message_to<'a>(

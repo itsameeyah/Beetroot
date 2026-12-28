@@ -12,7 +12,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use dashmap::DashSet;
-use pumpkin_config::beetroot::BeetrootVoiceChatConfig;
+use pumpkin_config::voicechat::VoiceChatConfig;
 use pumpkin_protocol::java::client::play::CCustomPayload;
 use pumpkin_util::text::TextComponent;
 use subtle::ConstantTimeEq;
@@ -74,9 +74,9 @@ impl VoiceServer {
 
     /// Starts the UDP voice engine and background maintenance sweep task.
     pub fn start(self: &Arc<Self>, server: &Arc<Server>) {
-        let cfg = pumpkin_config::beetroot::get().voice_chat.clone();
+        let cfg = pumpkin_config::voicechat::get();
         if !cfg.enabled {
-            info!("Built-in voice chat is disabled in beetroot.yml");
+            info!("Built-in voice chat is disabled in voicechat.yml");
             return;
         }
         if self.running.swap(true, Ordering::AcqRel) {
@@ -153,12 +153,10 @@ impl VoiceServer {
         }
     }
 
-    /// Synchronizes voice engine lifecycle state after `beetroot.yml` is reloaded.
+    /// Synchronizes voice engine lifecycle state after `voicechat.yml` is reloaded.
     pub fn on_config_reload(self: &Arc<Self>, server: &Arc<Server>) {
-        let (enabled, force_voice_chat) = {
-            let cfg = pumpkin_config::beetroot::get();
-            (cfg.voice_chat.enabled, cfg.voice_chat.force_voice_chat)
-        };
+        let cfg = pumpkin_config::voicechat::get();
+        let (enabled, force_voice_chat) = (cfg.enabled, cfg.force_voice_chat);
         let is_running = self.running.load(Ordering::Acquire);
         if !enabled && is_running {
             self.shutdown();
@@ -229,9 +227,9 @@ impl VoiceServer {
         let wire = entry.to_wire();
         drop(entry);
 
-        let cfg = pumpkin_config::beetroot::get();
-        if cfg.voice_chat.force_voice_chat {
-            let deadline = unix_time_ms().saturating_add(cfg.voice_chat.login_timeout_ms);
+        let cfg = pumpkin_config::voicechat::get();
+        if cfg.force_voice_chat {
+            let deadline = unix_time_ms().saturating_add(cfg.login_timeout_ms);
             self.state.pending_logins.insert(uuid, deadline);
         }
 
@@ -273,7 +271,7 @@ impl VoiceServer {
         if !self.is_running() {
             return;
         }
-        let cfg = pumpkin_config::beetroot::get().voice_chat.clone();
+        let cfg = pumpkin_config::voicechat::get();
         if !cfg.enabled {
             return;
         }
@@ -311,7 +309,7 @@ impl VoiceServer {
         group_id: Uuid,
         password: Option<&str>,
     ) -> Result<String, &'static str> {
-        let cfg = pumpkin_config::beetroot::get().voice_chat.clone();
+        let cfg = pumpkin_config::voicechat::get();
         if !cfg.groups_enabled {
             return Err("Voice chat groups are disabled on this server.");
         }
@@ -554,7 +552,7 @@ impl VoiceServer {
         &self,
         player: &Arc<Player>,
         data: &[u8],
-        cfg: &BeetrootVoiceChatConfig,
+        cfg: &VoiceChatConfig,
     ) {
         let Ok(req) = RequestSecretPacket::decode(data) else {
             return;
@@ -637,7 +635,7 @@ impl VoiceServer {
         player: &Arc<Player>,
         server: &Arc<Server>,
         data: &[u8],
-        cfg: &BeetrootVoiceChatConfig,
+        cfg: &VoiceChatConfig,
     ) {
         if !cfg.groups_enabled {
             return;
@@ -695,7 +693,7 @@ impl VoiceServer {
         player: &Arc<Player>,
         server: &Arc<Server>,
         data: &[u8],
-        cfg: &BeetrootVoiceChatConfig,
+        cfg: &VoiceChatConfig,
     ) {
         if !cfg.groups_enabled {
             return;
@@ -860,7 +858,7 @@ impl VoiceServer {
         enc_buf: &mut Vec<u8>,
         wire_buf: &mut Vec<u8>,
     ) {
-        let cfg = pumpkin_config::beetroot::get().voice_chat.clone();
+        let cfg = pumpkin_config::voicechat::get();
         let now = unix_time_ms();
         let keep_alive_interval = u64::try_from(cfg.keep_alive_ms.max(100)).unwrap_or(1000);
         let timeout_ms = keep_alive_interval.saturating_mul(10);
@@ -972,7 +970,7 @@ fn send_joined_group(player: &Player, group_id: Option<Uuid>, wrong_password: bo
     player.try_send_client_packet(&CCustomPayload::new(CH_JOINED_GROUP, &buf));
 }
 
-fn resolve_bind_addr(cfg: &BeetrootVoiceChatConfig) -> SocketAddr {
+fn resolve_bind_addr(cfg: &VoiceChatConfig) -> SocketAddr {
     let ip = if cfg.bind_address.trim().is_empty() {
         IpAddr::V4(Ipv4Addr::UNSPECIFIED)
     } else if let Ok(parsed) = cfg.bind_address.trim().parse::<IpAddr>() {

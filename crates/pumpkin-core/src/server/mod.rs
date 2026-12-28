@@ -221,6 +221,8 @@ pub struct Server {
     pub management_hub: Arc<crate::net::management::hub::ManagementHub>,
     /// Proximity voice chat server (Simple Voice Chat compatible).
     pub voice_server: Arc<crate::voice::VoiceServer>,
+    /// Built-in Flashback-compatible server-side replay recorder.
+    pub replay_manager: Arc<crate::replay::ReplayManager>,
     /// Cancelled when this server should stop. A child of [`crate::STOP_INTERRUPT`], so a
     /// process-wide stop reaches it, while an integrated server can stop without ending the
     /// process.
@@ -481,6 +483,7 @@ impl Server {
             level_info,
             management_hub,
             voice_server: crate::voice::VoiceServer::new(),
+            replay_manager: Arc::new(crate::replay::ReplayManager::new()),
             available_update: std::sync::OnceLock::new(),
         };
         let server = Arc::new(server);
@@ -1584,6 +1587,7 @@ impl Server {
 
     pub async fn shutdown(&self) {
         self.stop();
+        self.replay_manager.shutdown();
         self.voice_server.shutdown();
         self.management_hub.broadcast_server_stopping();
 
@@ -1706,6 +1710,16 @@ impl Server {
             sender_name,
             target_name,
         );
+        if self.replay_manager.is_recording() {
+            let content = message.decorated_content();
+            let disguised = pumpkin_protocol::java::client::play::CDisguisedChatMessage::new(
+                &content,
+                chat_type,
+                sender_name,
+                target_name,
+            );
+            self.replay_manager.record_global_packet(&disguised);
+        }
     }
 
     /// Gets the current difficulty of the server.
@@ -2071,6 +2085,9 @@ impl Server {
         });
         if self.voice_server.is_running() {
             self.voice_server.refresh_spatial_snapshot(self);
+        }
+        if self.replay_manager.is_recording() {
+            self.replay_manager.on_tick_end(self);
         }
         if self.tick_count.load(Ordering::Relaxed) % 20 == 0 {
             self.bandwidth.sample();

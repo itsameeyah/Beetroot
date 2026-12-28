@@ -914,6 +914,7 @@ impl TrackedEntity {
                 let packet = CSetEntityMetadata::new(self.entity_id.into(), buf);
                 match JavaClient::encode_packet(&packet) {
                     Ok(encoded) => {
+                        world.record_replay_packet_bytes(encoded.clone());
                         if let ClientPlatform::Java(client) = player.client.as_ref() {
                             client.try_enqueue_packet_data(encoded.clone());
                         }
@@ -2793,7 +2794,8 @@ impl TrackedEntity {
         .then_some(seen_by)
     }
 
-    pub fn send_to_tracking_players<P: ClientPacket + Sync>(&self, packet: &P, _world: &World) {
+    pub fn send_to_tracking_players<P: ClientPacket + Sync>(&self, packet: &P, world: &World) {
+        world.record_replay_packet(packet);
         if !self.has_viewers() {
             return;
         }
@@ -2958,6 +2960,7 @@ impl TrackedEntity {
             self.send_bedrock_if(be_packet, |_| true);
             return;
         }
+        world.record_replay_packet(je_packet);
         if !self.has_viewers() {
             return;
         }
@@ -3009,9 +3012,10 @@ impl TrackedEntity {
     pub fn send_to_tracking_players_filtered<P: ClientPacket + Sync, F: Fn(&Player) -> bool>(
         &self,
         packet: &P,
-        _world: &World,
+        world: &World,
         filter: F,
     ) {
+        world.record_replay_packet(packet);
         let seen_by = self
             .seen_by
             .read()
@@ -3037,9 +3041,10 @@ impl TrackedEntity {
         &self,
         je_packet: &J,
         be_packet: &B,
-        _world: &World,
+        world: &World,
         filter: F,
     ) {
+        world.record_replay_packet(je_packet);
         let seen_by = self
             .seen_by
             .read()

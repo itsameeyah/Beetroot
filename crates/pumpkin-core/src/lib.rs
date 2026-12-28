@@ -62,6 +62,7 @@ pub mod item;
 pub mod logging;
 pub mod net;
 pub mod plugin;
+pub mod replay;
 pub mod server;
 pub mod telemetry;
 #[cfg(test)]
@@ -544,6 +545,9 @@ impl PumpkinServer {
         self.server.start_telemetry();
         self.server.start_update_checker();
         self.server.voice_server.start(&self.server);
+        self.server
+            .replay_manager
+            .auto_start_if_configured(&self.server);
         self.server.management_hub.broadcast_server_started();
 
         while !SHOULD_STOP.load(Ordering::Relaxed) {

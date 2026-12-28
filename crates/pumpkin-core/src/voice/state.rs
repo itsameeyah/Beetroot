@@ -384,6 +384,8 @@ pub struct VoicePlayerEntry {
     pub entity_id: i32,
     /// Hashed dimension identifier.
     pub dimension_key: u64,
+    /// Dimension identifier string (e.g. `"minecraft:overworld"`).
+    pub dimension_name: &'static str,
     /// Feet position `[x, y, z]`.
     pub pos: [f64; 3],
     /// Eye position `[x, y + eye_height, z]`.
@@ -449,6 +451,7 @@ impl VoiceSpatialSnapshot {
                     uuid,
                     entity_id,
                     dimension_key: dim_key,
+                    dimension_name: world.dimension.minecraft_name,
                     pos: [pos.x, pos.y, pos.z],
                     eye_pos: [pos.x, pos.y + eye_height, pos.z],
                     is_spectator: player.is_spectator(),

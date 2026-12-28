@@ -17,6 +17,33 @@ use std::sync::Arc;
 use tracing::error;
 
 impl World {
+    /// Forwards a clientbound play packet to the active Flashback replay recorder (if any).
+    /// Fast-paths to a single relaxed atomic load (~1 ns) when no recording is active.
+    #[inline]
+    pub(crate) fn record_replay_packet<P: ClientPacket>(&self, packet: &P) {
+        if !crate::replay::is_any_recording() {
+            return;
+        }
+        if let Some(server) = self.server.upgrade() {
+            server
+                .replay_manager
+                .record_world_packet(self.dimension.minecraft_name, packet);
+        }
+    }
+
+    /// Forwards already-encoded clientbound play packet bytes to the active Flashback recorder.
+    #[inline]
+    pub(crate) fn record_replay_packet_bytes(&self, data: bytes::Bytes) {
+        if !crate::replay::is_any_recording() {
+            return;
+        }
+        if let Some(server) = self.server.upgrade() {
+            server
+                .replay_manager
+                .record_world_packet_bytes(self.dimension.minecraft_name, data);
+        }
+    }
+
     pub fn broadcast_java_clients<'a, P: ClientPacket>(
         packet: &P,
         recipients: impl Iterator<Item = &'a JavaClient>,
@@ -80,6 +107,7 @@ impl World {
     ///
     /// **Note:** This function acquires a lock on the `current_players` map, ensuring thread safety.
     pub fn broadcast_packet_all<P: ClientPacket>(&self, packet: &P) {
+        self.record_replay_packet(packet);
         let players = self.players.load();
         Self::broadcast_java_players(packet, players.iter());
     }
@@ -101,6 +129,7 @@ impl World {
         je_packet: &J,
         be_packet: &B,
     ) {
+        self.record_replay_packet(je_packet);
         Self::broadcast_editioned_to(je_packet, be_packet, self.players.load().iter());
     }
 
@@ -122,6 +151,7 @@ impl World {
         je_packet: &J,
         be_packet: &B,
     ) {
+        self.record_replay_packet(je_packet);
         let players = self.players.load();
         Self::broadcast_java_players(
             je_packet,
@@ -184,6 +214,7 @@ impl World {
             }
             buf.put_u8(255);
             let packet = CSetEntityMetadata::new(entity_id.into(), buf.into());
+            self.record_replay_packet(&packet);
             Self::broadcast_java_clients(&packet, java_recipients.into_iter());
         }
 
@@ -196,6 +227,7 @@ impl World {
     ///
     /// **Note:** This function acquires a lock on the `current_players` map, ensuring thread safety.
     pub fn broadcast_packet_except<P: ClientPacket>(&self, except: &[uuid::Uuid], packet: &P) {
+        self.record_replay_packet(packet);
         let players = self.players.load();
         Self::broadcast_java_players(
             packet,
@@ -207,6 +239,7 @@ impl World {
 
     /// Broadcasts a packet to all players who currently have the target chunk loaded.
     pub fn broadcast_to_chunk<P: ClientPacket>(&self, chunk_pos: Vector2<i32>, packet: &P) {
+        self.record_replay_packet(packet);
         let players = self.players.load();
 
         let recipients = players.iter().filter(|p| {
@@ -244,6 +277,7 @@ impl World {
         je_packet: &J,
         be_packet: &B,
     ) {
+        self.record_replay_packet(je_packet);
         let players = self.players.load();
         let mut java_recipients = Vec::new();
         let mut bedrock_recipients = Vec::new();
@@ -273,6 +307,7 @@ impl World {
         except: &[uuid::Uuid],
         packet: &P,
     ) {
+        self.record_replay_packet(packet);
         let players = self.players.load();
 
         let recipients = players.iter().filter(|p| {
@@ -294,6 +329,7 @@ impl World {
         je_packet: &J,
         be_packet: &B,
     ) {
+        self.record_replay_packet(je_packet);
         let players = self.players.load();
         let recipients = players.iter().filter(|p| {
             if except.contains(&p.get_entity().entity_uuid) {

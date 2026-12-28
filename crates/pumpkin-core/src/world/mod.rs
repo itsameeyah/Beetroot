@@ -2579,10 +2579,9 @@ impl World {
                     &CUpdateBlock::new(*block_pos, BlockState::to_be_network_id(*block_state_id)),
                 );
             } else {
-                Self::broadcast_java_players(
-                    &CMultiBlockUpdate::new(updates),
-                    players.iter().filter(in_range),
-                );
+                let multi_update = CMultiBlockUpdate::new(updates);
+                self.record_replay_packet(&multi_update);
+                Self::broadcast_java_players(&multi_update, players.iter().filter(in_range));
                 if has_bedrock {
                     for player in players.iter().filter(in_range) {
                         if let ClientPlatform::Bedrock(client) = player.client.as_ref() {
@@ -5273,6 +5272,7 @@ impl World {
             {
                 return;
             }
+            server.replay_manager.record_global_packet(&java);
             Self::broadcast_editioned_to(
                 &java,
                 &bedrock,

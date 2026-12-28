@@ -161,6 +161,7 @@ impl ScoreboardTarget for NoTarget {
 /// Sends shared scoreboard changes across dimensions to clients viewing the shared board.
 impl ScoreboardTarget for crate::server::Server {
     fn send_je<J: ClientPacket + Sync>(&self, je_packet: &J) {
+        self.replay_manager.record_global_packet(je_packet);
         World::broadcast_java_players(
             je_packet,
             self.players
@@ -1200,6 +1201,74 @@ impl Scoreboard {
             client.try_enqueue_scoreboard_packet(&BRemoveObjective {
                 objective_name: name.clone(),
             });
+        }
+    }
+
+    /// Emits a full Java scoreboard snapshot (objectives, display slots, scores, and teams)
+    /// to any [`ScoreboardTarget`] (used by Flashback replay snapshots).
+    pub(crate) fn send_snapshot_to_target(&self, target: &impl ScoreboardTarget) {
+        if !self.track_displayed_objectives {
+            for objective in self.objectives.values() {
+                target.send_je(&CUpdateObjectives::new(
+                    objective.name.clone(),
+                    Mode::Add,
+                    objective.display_name.clone(),
+                    objective.render_type,
+                    objective.number_format.clone(),
+                ));
+            }
+            for (slot, objective_name) in &self.display_slots {
+                if self.objectives.contains_key(objective_name) {
+                    target.send_je(&CDisplayObjective::new(*slot, objective_name.clone()));
+                }
+            }
+            for objective_scores in self.scores.values() {
+                for score in objective_scores.values() {
+                    target.send_je(&CUpdateScore::new(
+                        score.entity_name.clone(),
+                        score.objective_name.clone(),
+                        score.value,
+                        score.display_name.clone(),
+                        score.number_format.clone(),
+                    ));
+                }
+            }
+        }
+
+        for team in self.teams.values() {
+            let parameters = TeamParameters {
+                display_name: &team.display_name,
+                options: team.options,
+                nametag_visibility: team.nametag_visibility.to_str(),
+                collision_rule: team.collision_rule.to_str(),
+                color: team.color.map_or(-1, |color| color as i32),
+                player_prefix: &team.player_prefix,
+                player_suffix: &team.player_suffix,
+            };
+            let je_packet = CSetPlayerTeam {
+                team_name: team.name.clone(),
+                method: TeamMethod::Create,
+                parameters: Some(parameters),
+                players: team.players.clone().into(),
+            };
+            target.send_je(&je_packet);
+        }
+
+        if self.track_displayed_objectives {
+            let mut sent = FxHashSet::default();
+            for &(_, slot) in DISPLAY_SLOTS {
+                if let Some(name) = self.get_display_objective(slot)
+                    && let Some(objective) = self.objectives.get(name)
+                    && sent.insert(name)
+                {
+                    self.send_java_objective(
+                        objective,
+                        |packet| target.send_je(packet),
+                        |packet| target.send_je(packet),
+                        |packet| target.send_je(packet),
+                    );
+                }
+            }
         }
     }
 

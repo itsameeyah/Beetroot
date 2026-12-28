@@ -18,6 +18,10 @@ use tracing::{debug, warn};
 
 /// Beetroot performance configuration options (`beetroot.yml`).
 pub mod beetroot;
+/// Flashback server-side replay recording configuration options (`flashback.yml`).
+pub mod flashback;
+/// Built-in Simple Voice Chat configuration options (`voicechat.yml`).
+pub mod voicechat;
 /// Fun and experimental configuration options.
 pub mod fun;
 /// Server logging configuration options.

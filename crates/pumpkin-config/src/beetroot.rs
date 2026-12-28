@@ -40,7 +40,7 @@ fn store_path(path: PathBuf) {
 }
 
 /// Root configuration for Beetroot performance tuning (`beetroot.yml`).
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct BeetrootConfig {
     /// Networking and outbound buffer settings.
     pub networking: BeetrootNetworkingConfig,
@@ -56,8 +56,6 @@ pub struct BeetrootConfig {
     pub world: BeetrootWorldConfig,
     /// Natural mob spawning settings and per-category caps.
     pub spawning: BeetrootSpawningConfig,
-    /// Built-in Simple Voice Chat server settings.
-    pub voice_chat: BeetrootVoiceChatConfig,
 }
 
 /// Networking tuning options for Beetroot.
@@ -451,123 +449,6 @@ impl MobCapsConfig {
     }
 }
 
-/// Built-in Simple Voice Chat server configuration (`voice-chat:` section).
-#[derive(Debug, Clone, PartialEq)]
-pub struct BeetrootVoiceChatConfig {
-    /// Whether the built-in Simple Voice Chat server is enabled.
-    pub enabled: bool,
-    /// UDP port bound by the voice chat server.
-    pub port: u16,
-    /// Local IP address to bind the voice UDP socket to. Empty binds to all interfaces.
-    pub bind_address: String,
-    /// External host (and optional `:port`) advertised to clients. Empty uses the game connection host.
-    pub voice_host: String,
-    /// Maximum proximity voice distance in blocks.
-    pub max_voice_distance: f64,
-    /// Proximity voice distance in blocks when whispering.
-    pub whisper_distance: f64,
-    /// Broadcast range for plugins/APIs. Negative uses `max_voice_distance + 1.0`.
-    pub broadcast_range: f64,
-    /// Opus codec mode: `"voip"`, `"audio"`, or `"restricted_lowdelay"`.
-    pub codec: String,
-    /// Maximum transmission unit (MTU) size advertised to clients.
-    pub mtu_size: i32,
-    /// Keep-alive interval in milliseconds.
-    pub keep_alive_ms: i32,
-    /// Whether voice groups are enabled.
-    pub groups_enabled: bool,
-    /// Whether clients are allowed to record voice audio.
-    pub allow_recording: bool,
-    /// Whether spectators can interact with nearby voice channels.
-    pub spectator_interaction: bool,
-    /// Whether spectators hear from the perspective of a possessed player.
-    pub spectator_player_possession: bool,
-    /// Whether players without the voice chat mod should be kicked.
-    pub force_voice_chat: bool,
-    /// Timeout in milliseconds waiting for a client voice handshake before enforcing `force_voice_chat`.
-    pub login_timeout_ms: u64,
-    /// Whether unencrypted ping probes (`PING_V1`) are answered.
-    pub allow_pings: bool,
-    /// Whether legacy SVC v20 (2.6.x) clients are supported alongside native v21 (2.7.x / 26.4.1).
-    pub backwards_compatibility: bool,
-    /// Number of UDP voice worker threads. `0` selects automatically.
-    pub worker_threads: usize,
-    /// Per-connection UDP packet rate limit per second.
-    pub udp_rate_limit_per_sec: u32,
-    /// Per-player TCP voice plugin channel packet rate limit per second.
-    pub tcp_rate_limit_per_sec: u32,
-    /// Whether adaptive crowd-density distance scaling is enabled.
-    pub crowd_scaling_enabled: bool,
-    /// Number of nearby listeners before crowd distance scaling begins.
-    pub crowd_start_listeners: usize,
-    /// Minimum proximity voice distance in blocks under heavy crowd scaling.
-    pub crowd_min_distance: f64,
-    /// Maximum number of simultaneous voice listeners forwarded to a single player.
-    pub crowd_max_listeners: usize,
-}
-
-impl Default for BeetrootVoiceChatConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            port: 24454,
-            bind_address: String::new(),
-            voice_host: String::new(),
-            max_voice_distance: 48.0,
-            whisper_distance: 24.0,
-            broadcast_range: -1.0,
-            codec: "voip".to_string(),
-            mtu_size: 1275,
-            keep_alive_ms: 1000,
-            groups_enabled: true,
-            allow_recording: true,
-            spectator_interaction: false,
-            spectator_player_possession: false,
-            force_voice_chat: false,
-            login_timeout_ms: 10000,
-            allow_pings: true,
-            backwards_compatibility: true,
-            worker_threads: 0,
-            udp_rate_limit_per_sec: 250,
-            tcp_rate_limit_per_sec: 16,
-            crowd_scaling_enabled: true,
-            crowd_start_listeners: 16,
-            crowd_min_distance: 10.0,
-            crowd_max_listeners: 32,
-        }
-    }
-}
-
-impl BeetrootVoiceChatConfig {
-    /// Returns the wire ordinal for [`Self::codec`]:
-    /// `"audio" => 1`, `"restricted_lowdelay" => 2`, and `"voip"` (or any other value) `=> 0`.
-    #[must_use]
-    pub fn codec_ordinal(&self) -> u8 {
-        if self.codec.eq_ignore_ascii_case("audio") {
-            1
-        } else if self.codec.eq_ignore_ascii_case("restricted_lowdelay") {
-            2
-        } else {
-            0
-        }
-    }
-
-    /// Returns the effective broadcast range in blocks.
-    ///
-    /// Negative values default to `self.max_voice_distance + 1.0`, while
-    /// non-negative values are clamped to be at least `self.max_voice_distance`.
-    #[must_use]
-    pub const fn effective_broadcast_range(&self) -> f64 {
-        if self.broadcast_range < 0.0 {
-            self.max_voice_distance + 1.0
-        } else if self.broadcast_range > self.max_voice_distance {
-            self.broadcast_range
-        } else {
-            self.max_voice_distance
-        }
-    }
-}
-
 /// Returns the currently loaded [`BeetrootConfig`] snapshot.
 ///
 /// If neither [`init_from_dir`] nor [`reload`] has been called yet, returns the
@@ -870,14 +751,12 @@ impl BeetrootConfig {
             self.spawning.mob_caps.water_ambient
         );
 
-        write_voice_chat(&mut out, &self.voice_chat);
-
         out
     }
 }
 
-fn write_yaml_quoted(out: &mut String, key: &str, value: &str) {
-    let _ = write!(out, "  {key}: \"");
+pub(crate) fn write_yaml_quoted(out: &mut String, indent: &str, key: &str, value: &str) {
+    let _ = write!(out, "{indent}{key}: \"");
     for ch in value.chars() {
         if ch == '\\' || ch == '"' {
             out.push('\\');
@@ -885,64 +764,6 @@ fn write_yaml_quoted(out: &mut String, key: &str, value: &str) {
         out.push(ch);
     }
     out.push_str("\"\n");
-}
-
-fn write_voice_chat(out: &mut String, cfg: &BeetrootVoiceChatConfig) {
-    out.push_str("voice-chat:\n");
-    out.push_str("  # Built-in Simple Voice Chat server (v21 native + optional v20 compat).\n");
-    let _ = writeln!(out, "  enabled: {}", cfg.enabled);
-    let _ = writeln!(out, "  port: {}", cfg.port);
-    write_yaml_quoted(out, "bind-address", &cfg.bind_address);
-    write_yaml_quoted(out, "voice-host", &cfg.voice_host);
-    let _ = writeln!(out, "  max-voice-distance: {}", cfg.max_voice_distance);
-    let _ = writeln!(out, "  whisper-distance: {}", cfg.whisper_distance);
-    let _ = writeln!(out, "  broadcast-range: {}", cfg.broadcast_range);
-    write_yaml_quoted(out, "codec", &cfg.codec);
-    let _ = writeln!(out, "  mtu-size: {}", cfg.mtu_size);
-    let _ = writeln!(out, "  keep-alive-ms: {}", cfg.keep_alive_ms);
-    let _ = writeln!(out, "  groups-enabled: {}", cfg.groups_enabled);
-    let _ = writeln!(out, "  allow-recording: {}", cfg.allow_recording);
-    let _ = writeln!(
-        out,
-        "  spectator-interaction: {}",
-        cfg.spectator_interaction
-    );
-    let _ = writeln!(
-        out,
-        "  spectator-player-possession: {}",
-        cfg.spectator_player_possession
-    );
-    let _ = writeln!(out, "  force-voice-chat: {}", cfg.force_voice_chat);
-    let _ = writeln!(out, "  login-timeout-ms: {}", cfg.login_timeout_ms);
-    let _ = writeln!(out, "  allow-pings: {}", cfg.allow_pings);
-    let _ = writeln!(
-        out,
-        "  backwards-compatibility: {}",
-        cfg.backwards_compatibility
-    );
-    let _ = writeln!(out, "  worker-threads: {}", cfg.worker_threads);
-    let _ = writeln!(
-        out,
-        "  udp-rate-limit-per-sec: {}",
-        cfg.udp_rate_limit_per_sec
-    );
-    let _ = writeln!(
-        out,
-        "  tcp-rate-limit-per-sec: {}",
-        cfg.tcp_rate_limit_per_sec
-    );
-    let _ = writeln!(
-        out,
-        "  crowd-scaling-enabled: {}",
-        cfg.crowd_scaling_enabled
-    );
-    let _ = writeln!(
-        out,
-        "  crowd-start-listeners: {}",
-        cfg.crowd_start_listeners
-    );
-    let _ = writeln!(out, "  crowd-min-distance: {}", cfg.crowd_min_distance);
-    let _ = writeln!(out, "  crowd-max-listeners: {}", cfg.crowd_max_listeners);
 }
 
 fn write_lod_tier(out: &mut String, name: &str, tier: &LodTierConfig) {
@@ -1013,11 +834,11 @@ pub fn parse_yaml(input: &str) -> Result<BeetrootConfig, String> {
     Ok(cfg)
 }
 
-fn normalize_key(raw: &str) -> String {
+pub(crate) fn normalize_key(raw: &str) -> String {
     raw.trim().replace('_', "-").to_ascii_lowercase()
 }
 
-fn strip_yaml_comment(line: &str) -> &str {
+pub(crate) fn strip_yaml_comment(line: &str) -> &str {
     let mut quote: Option<char> = None;
     let mut prev_space = true;
     for (idx, ch) in line.char_indices() {
@@ -1042,7 +863,7 @@ fn strip_yaml_comment(line: &str) -> &str {
     line
 }
 
-fn unquote(val: &str) -> &str {
+pub(crate) fn unquote(val: &str) -> &str {
     let bytes = val.as_bytes();
     if bytes.len() >= 2
         && ((bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
@@ -1054,7 +875,7 @@ fn unquote(val: &str) -> &str {
     }
 }
 
-fn parse_bool(value: &str, key_path: &str, line_no: usize) -> Result<bool, String> {
+pub(crate) fn parse_bool(value: &str, key_path: &str, line_no: usize) -> Result<bool, String> {
     if value.eq_ignore_ascii_case("true")
         || value.eq_ignore_ascii_case("yes")
         || value.eq_ignore_ascii_case("on")
@@ -1072,7 +893,7 @@ fn parse_bool(value: &str, key_path: &str, line_no: usize) -> Result<bool, Strin
     }
 }
 
-fn parse_int<T>(value: &str, key_path: &str, line_no: usize) -> Result<T, String>
+pub(crate) fn parse_int<T>(value: &str, key_path: &str, line_no: usize) -> Result<T, String>
 where
     T: std::str::FromStr,
     T::Err: std::fmt::Display,
@@ -1082,7 +903,7 @@ where
         .map_err(|err| format!("line {line_no}: invalid number `{value}` for `{key_path}`: {err}"))
 }
 
-fn parse_float(value: &str, key_path: &str, line_no: usize) -> Result<f64, String> {
+pub(crate) fn parse_float(value: &str, key_path: &str, line_no: usize) -> Result<f64, String> {
     let parsed = value
         .parse::<f64>()
         .map_err(|err| format!("line {line_no}: invalid number `{value}` for `{key_path}`: {err}"))?;
@@ -1129,7 +950,7 @@ fn apply_setting(
         ["world"] => apply_world(&mut cfg.world, key, value, line_no),
         ["spawning"] => apply_spawning(&mut cfg.spawning, key, value, line_no),
         ["spawning", "mob-caps"] => apply_mob_cap(&mut cfg.spawning.mob_caps, key, value, line_no),
-        ["voice-chat"] => apply_voice_chat(&mut cfg.voice_chat, key, value, line_no),
+        // Legacy voice-chat settings (now in voicechat.yml) and unknown sections are ignored.
         _ => Ok(()),
     }
 }
@@ -1357,58 +1178,6 @@ fn apply_mob_cap(
     Ok(())
 }
 
-fn apply_voice_chat(
-    cfg: &mut BeetrootVoiceChatConfig,
-    key: &str,
-    value: &str,
-    line_no: usize,
-) -> Result<(), String> {
-    let full_key = format!("voice-chat.{key}");
-    match key {
-        "enabled" => cfg.enabled = parse_bool(value, &full_key, line_no)?,
-        "port" => cfg.port = parse_int(value, &full_key, line_no)?,
-        "bind-address" => cfg.bind_address = value.to_string(),
-        "voice-host" => cfg.voice_host = value.to_string(),
-        "max-voice-distance" => cfg.max_voice_distance = parse_float(value, &full_key, line_no)?,
-        "whisper-distance" => cfg.whisper_distance = parse_float(value, &full_key, line_no)?,
-        "broadcast-range" => cfg.broadcast_range = parse_float(value, &full_key, line_no)?,
-        "codec" => cfg.codec = value.to_string(),
-        "mtu-size" => cfg.mtu_size = parse_int(value, &full_key, line_no)?,
-        "keep-alive-ms" => cfg.keep_alive_ms = parse_int(value, &full_key, line_no)?,
-        "groups-enabled" => cfg.groups_enabled = parse_bool(value, &full_key, line_no)?,
-        "allow-recording" => cfg.allow_recording = parse_bool(value, &full_key, line_no)?,
-        "spectator-interaction" => {
-            cfg.spectator_interaction = parse_bool(value, &full_key, line_no)?;
-        }
-        "spectator-player-possession" => {
-            cfg.spectator_player_possession = parse_bool(value, &full_key, line_no)?;
-        }
-        "force-voice-chat" => cfg.force_voice_chat = parse_bool(value, &full_key, line_no)?,
-        "login-timeout-ms" => cfg.login_timeout_ms = parse_int(value, &full_key, line_no)?,
-        "allow-pings" => cfg.allow_pings = parse_bool(value, &full_key, line_no)?,
-        "backwards-compatibility" => {
-            cfg.backwards_compatibility = parse_bool(value, &full_key, line_no)?;
-        }
-        "worker-threads" => cfg.worker_threads = parse_int(value, &full_key, line_no)?,
-        "udp-rate-limit-per-sec" => {
-            cfg.udp_rate_limit_per_sec = parse_int(value, &full_key, line_no)?;
-        }
-        "tcp-rate-limit-per-sec" => {
-            cfg.tcp_rate_limit_per_sec = parse_int(value, &full_key, line_no)?;
-        }
-        "crowd-scaling-enabled" => {
-            cfg.crowd_scaling_enabled = parse_bool(value, &full_key, line_no)?;
-        }
-        "crowd-start-listeners" => {
-            cfg.crowd_start_listeners = parse_int(value, &full_key, line_no)?;
-        }
-        "crowd-min-distance" => cfg.crowd_min_distance = parse_float(value, &full_key, line_no)?,
-        "crowd-max-listeners" => cfg.crowd_max_listeners = parse_int(value, &full_key, line_no)?,
-        _ => {}
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::{BeetrootConfig, load_or_create_at, parse_yaml};
@@ -1580,32 +1349,6 @@ voice-chat:
             cfg.spawning.mob_caps.water_ambient,
             default.spawning.mob_caps.water_ambient
         );
-        assert!(default.voice_chat.enabled);
-        assert!(!cfg.voice_chat.enabled);
-        assert_eq!(cfg.voice_chat.port, 25570);
-        assert_eq!(cfg.voice_chat.bind_address, "127.0.0.1");
-        assert_eq!(cfg.voice_chat.voice_host, "voice.example.com:25570");
-        assert_eq!(cfg.voice_chat.max_voice_distance, 64.5);
-        assert_eq!(cfg.voice_chat.whisper_distance, 16.0);
-        assert_eq!(cfg.voice_chat.broadcast_range, 80.0);
-        assert_eq!(cfg.voice_chat.codec, "restricted_lowdelay");
-        assert_eq!(cfg.voice_chat.mtu_size, 1024);
-        assert_eq!(cfg.voice_chat.keep_alive_ms, 1500);
-        assert!(!cfg.voice_chat.groups_enabled);
-        assert!(!cfg.voice_chat.allow_recording);
-        assert!(cfg.voice_chat.spectator_interaction);
-        assert!(cfg.voice_chat.spectator_player_possession);
-        assert!(cfg.voice_chat.force_voice_chat);
-        assert_eq!(cfg.voice_chat.login_timeout_ms, 5000);
-        assert!(!cfg.voice_chat.allow_pings);
-        assert!(!cfg.voice_chat.backwards_compatibility);
-        assert_eq!(cfg.voice_chat.worker_threads, 4);
-        assert_eq!(cfg.voice_chat.udp_rate_limit_per_sec, 500);
-        assert_eq!(cfg.voice_chat.tcp_rate_limit_per_sec, 32);
-        assert!(!cfg.voice_chat.crowd_scaling_enabled);
-        assert_eq!(cfg.voice_chat.crowd_start_listeners, 20);
-        assert_eq!(cfg.voice_chat.crowd_min_distance, 8.5);
-        assert_eq!(cfg.voice_chat.crowd_max_listeners, 64);
     }
 
     #[test]
@@ -1625,10 +1368,6 @@ voice-chat:
         let err = parse_yaml("world:\n  max-scheduled-ticks-per-tick: nope\n").unwrap_err();
         assert!(err.contains("line 2"), "{err}");
         assert!(err.contains("world.max-scheduled-ticks-per-tick"), "{err}");
-
-        let err = parse_yaml("voice-chat:\n  max-voice-distance: NaN\n").unwrap_err();
-        assert!(err.contains("line 2"), "{err}");
-        assert!(err.contains("voice-chat.max-voice-distance"), "{err}");
     }
 
     #[test]
@@ -1699,20 +1438,6 @@ voice-chat:
             .effective_max_scheduled_ticks(),
             1024
         );
-
-        let mut vc = super::BeetrootVoiceChatConfig::default();
-        assert_eq!(vc.codec_ordinal(), 0);
-        vc.codec = "audio".to_string();
-        assert_eq!(vc.codec_ordinal(), 1);
-        vc.codec = "restricted_lowdelay".to_string();
-        assert_eq!(vc.codec_ordinal(), 2);
-        vc.codec = "unknown".to_string();
-        assert_eq!(vc.codec_ordinal(), 0);
-        assert_eq!(vc.effective_broadcast_range(), 49.0);
-        vc.broadcast_range = 12.0;
-        assert_eq!(vc.effective_broadcast_range(), 48.0);
-        vc.broadcast_range = 96.0;
-        assert_eq!(vc.effective_broadcast_range(), 96.0);
     }
 
     #[test]
@@ -1776,12 +1501,6 @@ voice-chat:
                     ..super::MobCapsConfig::default()
                 },
                 ..super::BeetrootSpawningConfig::default()
-            },
-            voice_chat: super::BeetrootVoiceChatConfig {
-                port: 24455,
-                voice_host: "mc.example.com".to_string(),
-                codec: "audio".to_string(),
-                ..super::BeetrootVoiceChatConfig::default()
             },
         };
         std::fs::write(&path, custom.to_yaml()).unwrap();

@@ -162,11 +162,25 @@ Every single benchmark — including all original scenarios, Civ-event town/team
 ### Phase 20 — Full Beetroot Rebranding Pass (`b58e4e7`)
 - Custom 16-line truecolor pixel-art Beetroot ANSI startup banner, `Beetroot` Java F3 client brand, default Java/Bedrock MOTD, Bedrock world/server name, all 25 locale files (`Beetroot %s`), `/version` & `/pumpkin` upstream attribution, crash reports, and disabled upstream Pumpkin telemetry, update checker, and `bug_report` links by default while preserving 100% upstream Pumpkin plugin/WIT/ABI, `pumpkin.toml`, and world compatibility.
 
+### Phase 21 — Built-In Whole-World Flashback Replay Recording, Simple Voice Chat Audio & Config Split
+- **Native Omniscient Flashback Server-Side Replay Recorder (`crates/pumpkin-core/src/replay/` + `flashback.yml` + `/replay` / `/flashback`):**
+  - Records every loaded chunk and every player/mob at full 20 Hz quality (bypassing Crowd LOD) directly into Flashback-compatible `.zip` archives (`MAGIC = 0xD780E884`, `metadata.json`, `cN.flashback` 5-minute snapshot rollovers, `level_chunk_caches/` with `xxHash64` chunk deduplication, `beetroot_replay.json`).
+  - Zero-overhead global `AtomicBool` fast path when idle; dedicated low-priority `Beetroot-Replay-IO` (`nice +5`) background worker thread with bounded lock-free queue, off-thread chunk encoding on cache misses, configurable `max-disk-gb` safety cap, and async ZIP finalization.
+  - Lazy per-dimension recording (Nether/End files are only created if a player actually visits them) with tick-aligned zero-padding so late-joining dimensions stay synced to tick `0`, plus cross-dimension entry markers.
+  - Full **Simple Voice Chat audio recording** integrated directly into replays: raw Opus mic frames from Beetroot's built-in SVC UDP workers are decoded off the tick thread with pure-Rust `kodecs-opus` into 48 kHz mono PCM `flashback:action/simple_voice_chat_sound_optional` frames (proximity, whisper, spectator locational, and group/static audio, controlled by `record-voice-chat` in `flashback.yml`).
+  - Live `/replay` (alias `/flashback`) commands: `start [name]`, `stop`, `pause`, `resume`, `marker <desc>`, `status`, `verify <file>`, and `reload`.
+  - **Real-Client Verified in Flashback (`26.4`):** verified smooth playback, instant tick-0 chunk snapshots, `/spreadplayers` dynamic chunk expansion (400 → 1,527 cached chunks across a 440×440 area), markers, and 3D spatial Simple Voice Chat audio (44,962 decoded voice frames, 0 dropped events).
+- **Separate Config Files (`beetroot.yml`, `voicechat.yml`, `flashback.yml`):**
+  - Split Simple Voice Chat settings out of `beetroot.yml` into standalone `voicechat.yml` (with automatic migration of legacy `voice-chat:` sections from `beetroot.yml`), added `flashback.yml`, and wired `/beetroot reload` to reload all three files cleanly.
+- **Fast Dev Iteration Builds:**
+  - Added `.cargo/config.toml` (`jobs = 14`, `target-cpu=x86-64-v3`, `lld`) and `[profile.dev]` optimizations (`debug = false`, `incremental = true`, `codegen-units = 64`, `opt-level = 2` on third-party crates).
+
 ---
 
 ## Next Up & Future Backlog
-- **Flashback Server-Side Replay Recording (Stretch Goal):**
-  - Native built-in server-side replay recorder producing Flashback-compatible replay files directly inside Beetroot (zero external mod/plugin overhead, async chunked I/O off the tick thread).
+- **Modified Flashback Fabric Client Fork (Stretch Goal):**
+  - Dynamic camera-based chunk and entity loading/unloading in the Flashback editor so huge 50,000+ chunk / 1,000-player whole-world recordings play smoothly without client OOM or stutter.
+  - Camera-path lookahead preloading that inspects the camera keyframe path and preloads chunks visible along the entire path (including across cuts/teleports) so editor playback and video exports feel seamless.
 - **Block-Placing & Breaking Stress Benchmark (`mcbot` + `pumpkin_bench.py`):**
   - Add a benchmark where hundreds of bots actively place/break blocks in a shared area to test block-change broadcasts, `encoded_chunk_cache` invalidation, lighting, and neighbor updates.
 - **Live Client Voice + `/perf` + `/tpsbar` Playtest:**

@@ -63,6 +63,7 @@ mod raid;
 mod random;
 mod recipe;
 mod reload;
+mod replay;
 mod r#return;
 mod ride;
 mod rotate;
@@ -199,6 +200,7 @@ pub fn default_dispatcher(
     stopsound::register(&mut dispatcher, registry);
     waypoint::register(&mut dispatcher, registry);
     voicechat::register(&mut dispatcher, registry);
+    replay::register(&mut dispatcher, registry);
     raid::register(&mut dispatcher, registry);
     deop::register(&mut dispatcher, registry);
     kick::register(&mut dispatcher, registry);

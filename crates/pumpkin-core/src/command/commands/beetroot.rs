@@ -14,28 +14,44 @@ struct ReloadExecutor;
 
 impl CommandExecutor for ReloadExecutor {
     fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
-        match pumpkin_config::beetroot::reload() {
-            Ok(_cfg) => {
-                if let Some(server) = context.source.server.as_ref() {
-                    server.voice_server.on_config_reload(server);
-                }
-                let path = pumpkin_config::beetroot::config_path();
-                context.source.send_message(
-                    TextComponent::text(format!(
-                        "Reloaded beetroot configuration from {}.",
-                        path.display()
-                    ))
-                    .color_named(NamedColor::Green),
-                );
-                Ok(1)
-            }
-            Err(err) => {
-                context.source.send_message(
-                    TextComponent::text(format!("Failed to reload beetroot.yml: {err}"))
-                        .color_named(NamedColor::Red),
-                );
-                Ok(0)
-            }
+        let beetroot_res = pumpkin_config::beetroot::reload();
+        let voicechat_res = pumpkin_config::voicechat::reload();
+        let flashback_res = pumpkin_config::flashback::reload();
+
+        if voicechat_res.is_ok()
+            && let Some(server) = context.source.server.as_ref()
+        {
+            server.voice_server.on_config_reload(server);
+        }
+
+        let mut errors = Vec::new();
+        if let Err(err) = beetroot_res {
+            errors.push(format!("beetroot.yml: {err}"));
+        }
+        if let Err(err) = voicechat_res {
+            errors.push(format!("voicechat.yml: {err}"));
+        }
+        if let Err(err) = flashback_res {
+            errors.push(format!("flashback.yml: {err}"));
+        }
+
+        if errors.is_empty() {
+            context.source.send_message(
+                TextComponent::text(format!(
+                    "Reloaded beetroot configuration ({}, {}, {}).",
+                    pumpkin_config::beetroot::config_path().display(),
+                    pumpkin_config::voicechat::config_path().display(),
+                    pumpkin_config::flashback::config_path().display(),
+                ))
+                .color_named(NamedColor::Green),
+            );
+            Ok(1)
+        } else {
+            context.source.send_message(
+                TextComponent::text(format!("Failed to reload: {}", errors.join("; ")))
+                    .color_named(NamedColor::Red),
+            );
+            Ok(0)
         }
     }
 }

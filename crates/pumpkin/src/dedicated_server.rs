@@ -30,6 +30,8 @@ pub async fn run(options: DedicatedServerOptions) {
 
     let config = PumpkinConfig::load(&exec_dir);
     let beetroot_load = pumpkin_config::beetroot::init_from_dir(&exec_dir);
+    let voicechat_load = pumpkin_config::voicechat::init_from_dir(&exec_dir);
+    let flashback_load = pumpkin_config::flashback::init_from_dir(&exec_dir);
 
     if options.init_settings {
         exit(0);
@@ -45,6 +47,20 @@ pub async fn run(options: DedicatedServerOptions) {
             pumpkin_config::beetroot::config_path().display()
         ),
         Err(err) => warn!("Failed to load beetroot.yml ({err}); using defaults"),
+    }
+    match voicechat_load {
+        Ok(_) => info!(
+            "Loaded voicechat.yml from {}",
+            pumpkin_config::voicechat::config_path().display()
+        ),
+        Err(err) => warn!("Failed to load voicechat.yml ({err}); using defaults"),
+    }
+    match flashback_load {
+        Ok(_) => info!(
+            "Loaded flashback.yml from {}",
+            pumpkin_config::flashback::config_path().display()
+        ),
+        Err(err) => warn!("Failed to load flashback.yml ({err}); using defaults"),
     }
 
     if let Some(target_arg) = options.convert_world {

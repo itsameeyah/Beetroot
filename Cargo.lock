@@ -2186,6 +2186,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "kodecs-opus"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "92e62d9c71925806f4bec004ef54b096f2c63354a94dd151ce7b4173c54da613"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "kqueue"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3186,6 +3195,7 @@ dependencies = [
  "hkdf",
  "hmac 0.13.0",
  "indexmap",
+ "kodecs-opus",
  "libc",
  "libloading",
  "md5",
@@ -3230,6 +3240,7 @@ dependencies = [
  "webrtc",
  "x25519-dalek",
  "xxhash-rust",
+ "zip",
 ]
 
 [[package]]

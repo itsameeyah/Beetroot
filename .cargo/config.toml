@@ -1,0 +1,6 @@
+[build]
+jobs = 14
+
+[target.x86_64-unknown-linux-gnu]
+# Avoid LLVM Zen 4 AVX-512 SIGILL bug (-C target-cpu=native) and use fast lld linker.
+rustflags = ["-C", "target-cpu=x86-64-v3", "-C", "link-arg=-fuse-ld=lld"]
