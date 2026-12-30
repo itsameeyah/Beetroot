@@ -13,8 +13,8 @@ pub mod flowing {
 
 use crate::entity::EntityBase;
 use crate::world::World;
-use pumpkin_data::BlockStateId;
-use pumpkin_data::fluid::Fluid;
+use pumpkin_data::fluid::{Fluid, FluidState};
+use pumpkin_data::{BlockDirection, BlockStateId};
 use pumpkin_util::math::position::BlockPos;
 use std::sync::Arc;
 
@@ -80,4 +80,13 @@ pub trait FluidBehaviour: Send + Sync {
     }
 
     fn random_tick(&self, _fluid: &'static Fluid, _world: &Arc<World>, _block_pos: &BlockPos) {}
+
+    fn can_be_replaced_with(
+        &self,
+        _fluid_state: &FluidState,
+        _incoming_fluid: &'static Fluid,
+        _direction: BlockDirection,
+    ) -> bool {
+        false
+    }
 }

@@ -9,7 +9,7 @@ use crate::{
     entity::EntityBase,
     world::World,
 };
-use pumpkin_data::fluid::FlowingFluidProperties;
+use pumpkin_data::fluid::{FlowingFluidProperties, FluidState};
 use pumpkin_data::{
     Block, BlockDirection, BlockState, BlockStateId,
     damage::DamageType,
@@ -236,6 +236,16 @@ impl FluidBehaviour for FlowingLava {
                 }
             }
         }
+    }
+
+    fn can_be_replaced_with(
+        &self,
+        fluid_state: &FluidState,
+        incoming_fluid: &'static Fluid,
+        _direction: BlockDirection,
+    ) -> bool {
+        // Vanilla `LavaFluid.canBeReplacedWith`: 4/9 block height threshold.
+        fluid_state.height >= 0.444_444_45 && incoming_fluid.has_tag(&tag::Fluid::MINECRAFT_WATER)
     }
 }
 

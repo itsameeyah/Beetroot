@@ -143,13 +143,42 @@ pub trait FlowingFluid: Send + Sync {
         self.try_flow(world, fluid, block_pos, &state_for_spreading);
     }
 
-    /// Attempts to flow fluid from a position, prioritizing downward flow.
-    ///
-    /// Flow priority:
-    /// 1. Down - if space below, create falling fluid (level 8)
-    /// 2. Sides - spread horizontally using pathfinding
-    ///
-    /// Sources with 3+ adjacent sources also spread to sides when flowing down.
+    fn is_source_of(&self, fluid: &'static Fluid, state_id: BlockStateId) -> bool {
+        self.get_effective_props(fluid, state_id)
+            .is_some_and(|p| p.level == Level::L8 && p.falling == Falling::False)
+    }
+
+    fn is_water_hole(&self, world: &Arc<World>, fluid: &'static Fluid, pos: &BlockPos) -> bool {
+        let below_pos = pos.down();
+        let below_state_id = world.get_block_state_id(&below_pos);
+        if self.has_fluid_at(fluid, below_state_id) {
+            return true;
+        }
+        physics::can_be_replaced(Block::from_state_id(below_state_id))
+    }
+
+    #[must_use]
+    fn can_fluid_be_replaced_down(
+        world: &World,
+        incoming_fluid: &'static Fluid,
+        below_state_id: BlockStateId,
+    ) -> bool {
+        let (below_fluid, below_fluid_state) = Fluid::fluid_state_of(below_state_id);
+        if below_fluid_state.is_empty {
+            return true;
+        }
+        world
+            .block_registry
+            .get_pumpkin_fluid(below_fluid.id)
+            .is_some_and(|behaviour| {
+                behaviour.can_be_replaced_with(
+                    &below_fluid_state,
+                    incoming_fluid,
+                    BlockDirection::Down,
+                )
+            })
+    }
+
     fn try_flow(
         &self,
         world: &Arc<World>,
@@ -158,25 +187,26 @@ pub trait FlowingFluid: Send + Sync {
         props: &FlowingFluidProperties,
     ) {
         let below_pos = block_pos.down();
-        let is_hole = physics::can_be_replaced(world.get_block(&below_pos));
+        let below_state_id = world.get_block_state_id(&below_pos);
+        let below_block = Block::from_state_id(below_state_id);
+        let is_source = props.level == Level::L8 && props.falling == Falling::False;
 
-        // Try to flow down first
-        if is_hole {
+        if !self.is_source_of(fluid, below_state_id)
+            && physics::can_be_replaced(below_block)
+            && Self::can_fluid_be_replaced_down(world, fluid, below_state_id)
+        {
             let falling_props = self.get_flowing(Level::L8, true);
             self.spread_to(world, fluid, &below_pos, falling_props);
 
-            // Check if we should also spread to sides
-            if props.level == Level::L8 && props.falling == Falling::False {
-                let source_count = self.count_source_neighbors(world, fluid, block_pos);
-                if source_count >= 3 {
-                    self.flow_to_sides(world, fluid, block_pos, props);
-                }
+            if self.count_source_neighbors(world, fluid, block_pos) >= 3 {
+                self.flow_to_sides(world, fluid, block_pos, props);
             }
             return;
         }
 
-        // Check if fluid should flow to the side(s)
-        self.flow_to_sides(world, fluid, block_pos, props);
+        if is_source || !self.is_water_hole(world, fluid, block_pos) {
+            self.flow_to_sides(world, fluid, block_pos, props);
+        }
     }
 
     fn count_source_neighbors(

@@ -8,12 +8,6 @@ use pumpkin_data::{
 use pumpkin_util::math::position::BlockPos;
 use std::sync::Arc;
 
-/// Checks if a position has a hole (downward flow opportunity) below it.
-fn is_hole(world: &Arc<World>, pos: &BlockPos) -> bool {
-    let below_pos = pos.down();
-    physics::can_be_replaced(world.get_block(&below_pos))
-}
-
 /// Determines valid spread directions for fluid flow using hole-first priority.
 ///
 /// - Holes (downward flow opportunities) get distance 0 priority
@@ -59,7 +53,7 @@ pub fn get_spread<T: FlowingFluid + Sync + ?Sized>(
         };
 
         // Holes get distance 0
-        let slope_dist = if is_hole(world, &side_pos) {
+        let slope_dist = if fluid_impl.is_water_hole(world, fluid, &side_pos) {
             0
         } else {
             get_in_flow_down_distance_iterative(
@@ -130,7 +124,7 @@ pub fn get_in_flow_down_distance_iterative<T: FlowingFluid + Sync + ?Sized>(
         let (pos, distance) = queue[head];
         head += 1;
 
-        if physics::can_be_replaced(world.get_block(&pos.down())) {
+        if fluid_impl.is_water_hole(world, fluid, &pos) {
             return distance;
         }
         if distance == reach {
