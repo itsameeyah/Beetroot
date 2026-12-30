@@ -355,6 +355,9 @@ fn check_block(
     context: &ClipContext,
 ) -> Option<BlockHitResult> {
     let state = accessor.get_block_state(block_pos);
+    if state.is_air() {
+        return None;
+    }
 
     let block_hit = match context.block {
         ClipBlock::Collider if state.id.to_block() == &Block::MOVING_PISTON => clip_block_shapes(
@@ -365,12 +368,18 @@ fn check_block(
             from,
             to,
         ),
-        ClipBlock::Collider => clip_block_shapes(
-            state.get_block_collision_shapes_at(block_pos),
-            block_pos,
-            from,
-            to,
-        ),
+        ClipBlock::Collider => {
+            if state.collision_shapes.is_empty() {
+                None
+            } else {
+                clip_block_shapes(
+                    state.get_block_collision_shapes_at(block_pos),
+                    block_pos,
+                    from,
+                    to,
+                )
+            }
+        }
         ClipBlock::Outline => clip_block_shapes(
             state.get_block_outline_shapes_at(block_pos),
             block_pos,
@@ -391,7 +400,11 @@ fn check_block(
         }
     };
 
-    let fluid_hit = clip_fluid(state, block_pos, from, to, context.fluid);
+    let fluid_hit = if matches!(context.fluid, ClipFluid::None) {
+        None
+    } else {
+        clip_fluid(state, block_pos, from, to, context.fluid)
+    };
 
     match (block_hit, fluid_hit) {
         (Some((bt, bdir, bpos, binside)), Some((ft, fdir, fpos, finside))) => {

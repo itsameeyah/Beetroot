@@ -2089,7 +2089,9 @@ impl Server {
         if self.replay_manager.is_recording() {
             self.replay_manager.on_tick_end(self);
         }
-        if self.tick_count.load(Ordering::Relaxed) % 20 == 0 {
+        if self.tick_count.load(Ordering::Relaxed) % 20 == 0
+            || self.bandwidth.elapsed_since_sample_ms() >= 1000
+        {
             self.bandwidth.sample();
             if !self.tps_bar.is_empty() {
                 self.tps_bar.update_all(self);

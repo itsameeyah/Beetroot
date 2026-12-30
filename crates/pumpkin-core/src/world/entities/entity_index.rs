@@ -150,10 +150,20 @@ fn update_cell_membership(
     }
 }
 
+fn may_be_collidable(entity: &dyn EntityBase) -> bool {
+    let entity_type = entity.get_entity().entity_type;
+    entity.is_collidable(None)
+        || entity_type == &EntityType::HAPPY_GHAST
+        || entity_type == &EntityType::SHULKER
+}
+
 struct Index {
     registry: Weak<Registry>,
     epoch: u64,
     indexed_len: usize,
+    entries: Vec<Option<Arc<dyn EntityBase>>>,
+    live_count: usize,
+    has_duplicate_uuids: bool,
     ptrs: Vec<usize>,
     slots: FxHashMap<i32, usize>,
     uuids: FxHashMap<Uuid, usize>,
@@ -163,6 +173,8 @@ struct Index {
     types: Vec<&'static EntityType>,
     /// Mobs with game event listeners, in list order.
     listeners: Vec<usize>,
+    /// Potentially solid/collidable entities (boats, rafts, shulkers, happy ghasts, cushions).
+    collidables: Vec<usize>,
     // Parts can extend beyond the parent box. Keep them out of ticking and saving.
     parts: Vec<Weak<dyn EntityBase>>,
     cells: FxHashMap<Cell, Vec<usize>>,
@@ -175,6 +187,9 @@ impl Default for Index {
             registry: Weak::new(),
             epoch: u64::MAX,
             indexed_len: 0,
+            entries: Vec::new(),
+            live_count: 0,
+            has_duplicate_uuids: false,
             ptrs: Vec::new(),
             slots: FxHashMap::default(),
             uuids: FxHashMap::default(),
@@ -182,6 +197,7 @@ impl Default for Index {
             bounds: Vec::new(),
             types: Vec::new(),
             listeners: Vec::new(),
+            collidables: Vec::new(),
             parts: Vec::new(),
             cells: FxHashMap::default(),
             oversized: Vec::new(),
@@ -195,7 +211,8 @@ impl Index {
     }
 
     fn prefix_matches(&self, registry: &Registry) -> bool {
-        self.ptrs.len() == self.indexed_len
+        self.entries.len() == self.indexed_len
+            && self.ptrs.len() == self.indexed_len
             && registry.len() >= self.indexed_len
             && self
                 .ptrs
@@ -204,12 +221,22 @@ impl Index {
                 .all(|(&ptr, registered)| ptr == Arc::as_ptr(registered).cast::<()>().addr())
     }
 
-    fn index_slot(&mut self, slot: usize, registered: &Arc<dyn EntityBase>) {
+    fn index_slot(&mut self, registered: &Arc<dyn EntityBase>) {
+        let slot = self.entries.len();
         let entity = registered.get_entity();
+        self.entries.push(Some(Arc::clone(registered)));
+        self.live_count += 1;
         self.ptrs.push(Arc::as_ptr(registered).cast::<()>().addr());
         self.slots.insert(entity.entity_id, slot);
         // The first in list order wins, like a linear search.
-        self.uuids.entry(entity.entity_uuid).or_insert(slot);
+        match self.uuids.entry(entity.entity_uuid) {
+            std::collections::hash_map::Entry::Occupied(_) => {
+                self.has_duplicate_uuids = true;
+            }
+            std::collections::hash_map::Entry::Vacant(vacant) => {
+                vacant.insert(slot);
+            }
+        }
         self.types.push(entity.entity_type);
         if let Some(mob) = registered.get_mob() {
             if has_game_event_listener(mob) {
@@ -217,11 +244,63 @@ impl Index {
             }
             mob.collect_sub_entities(&mut self.parts);
         }
+        if may_be_collidable(registered.as_ref()) {
+            self.collidables.push(slot);
+        }
         let bounds = entity.bounding_box.load();
         self.bounds.push(AtomicCell::new(bounds));
         let range = Self::entity_range(&bounds);
         self.ranges.push(range);
         self.insert(slot, range);
+    }
+
+    fn remove_by_id(&mut self, entity_id: i32) -> bool {
+        let Some(slot) = self.slots.remove(&entity_id) else {
+            return false;
+        };
+        if let Some(entry) = self.entries[slot].take() {
+            self.live_count = self.live_count.saturating_sub(1);
+            let uuid = entry.get_entity().entity_uuid;
+            if self.uuids.get(&uuid) == Some(&slot) {
+                self.uuids.remove(&uuid);
+            }
+            if !self.parts.is_empty()
+                && let Some(mob) = entry.get_mob()
+            {
+                let mut removed_parts = Vec::new();
+                mob.collect_sub_entities(&mut removed_parts);
+                if !removed_parts.is_empty() {
+                    self.parts
+                        .retain(|part| !removed_parts.iter().any(|r| Weak::ptr_eq(part, r)));
+                }
+            }
+        }
+        self.ptrs[slot] = 0;
+        if let Some(prev_range) = self.ranges[slot].take() {
+            for cell in prev_range.cells() {
+                if let Some(members) = self.cells.get_mut(&cell) {
+                    remove_unordered(members, slot);
+                    if members.is_empty() {
+                        self.cells.remove(&cell);
+                    }
+                }
+            }
+        } else {
+            remove_unordered(&mut self.oversized, slot);
+        }
+        if !self.listeners.is_empty()
+            && let Some(pos) = self.listeners.iter().position(|&s| s == slot)
+        {
+            self.listeners.remove(pos);
+        }
+        if !self.collidables.is_empty() {
+            remove_unordered(&mut self.collidables, slot);
+        }
+        true
+    }
+
+    fn needs_compaction(&self) -> bool {
+        self.entries.len() > 4096 && self.live_count.saturating_mul(4) < self.entries.len()
     }
 
     fn sync(&mut self, registry: &Arc<Registry>, current_epoch: u64) {
@@ -232,6 +311,7 @@ impl Index {
         {
             let extra = registry.len() - self.indexed_len;
             if extra > 0 {
+                self.entries.reserve(extra);
                 self.ptrs.reserve(extra);
                 self.slots.reserve(extra);
                 self.uuids.reserve(extra);
@@ -239,8 +319,8 @@ impl Index {
                 self.bounds.reserve(extra);
                 self.types.reserve(extra);
                 let base = self.indexed_len;
-                for (offset, registered) in registry[base..].iter().enumerate() {
-                    self.index_slot(base + offset, registered);
+                for registered in &registry[base..] {
+                    self.index_slot(registered);
                 }
                 self.indexed_len = registry.len();
             }
@@ -252,6 +332,9 @@ impl Index {
 
     fn rebuild(&mut self, registry: &Arc<Registry>, current_epoch: u64) {
         let len = registry.len();
+        self.entries.clear();
+        self.live_count = 0;
+        self.has_duplicate_uuids = false;
         self.ptrs.clear();
         self.slots.clear();
         self.uuids.clear();
@@ -261,15 +344,17 @@ impl Index {
         self.types.clear();
         self.bounds.clear();
         self.listeners.clear();
+        self.collidables.clear();
         self.parts.clear();
+        self.entries.reserve(len);
         self.ptrs.reserve(len);
         self.slots.reserve(len);
         self.uuids.reserve(len);
         self.ranges.reserve(len);
         self.bounds.reserve(len);
         self.types.reserve(len);
-        for (slot, registered) in registry.iter().enumerate() {
-            self.index_slot(slot, registered);
+        for registered in registry.iter() {
+            self.index_slot(registered);
         }
         self.registry = Arc::downgrade(registry);
         self.epoch = current_epoch;
@@ -308,16 +393,6 @@ impl Index {
         area.intersects(&self.bounds[slot].load())
     }
 
-    fn intersecting_slots(
-        &self,
-        area: &BoundingBox,
-        matches: impl Fn(&'static EntityType) -> bool,
-    ) -> Vec<usize> {
-        let mut slots = Vec::new();
-        self.collect_intersecting_slots(area, matches, &mut slots);
-        slots
-    }
-
     fn collect_intersecting_slots(
         &self,
         area: &BoundingBox,
@@ -341,8 +416,11 @@ impl Index {
             return;
         }
         let Some(range) = CellRange::of(area, ENTITY_CELL_SIZE) else {
-            for slot in 0..self.types.len() {
-                if !is_non_pushable_clutter(self.types[slot]) && self.intersects(slot, area) {
+            for slot in 0..self.entries.len() {
+                if self.entries[slot].is_some()
+                    && !is_non_pushable_clutter(self.types[slot])
+                    && self.intersects(slot, area)
+                {
                     slots.push(slot);
                     if slots.len() >= limit {
                         return;
@@ -406,7 +484,9 @@ impl Index {
         slots.clear();
         let matches = |slot: &usize| matches(self.types[*slot]);
         let Some(range) = CellRange::of(area, ENTITY_CELL_SIZE) else {
-            slots.extend((0..self.types.len()).filter(matches));
+            slots.extend(
+                (0..self.entries.len()).filter(|slot| self.entries[*slot].is_some() && matches(slot)),
+            );
             return;
         };
         let has_oversized = if self.oversized.is_empty() {
@@ -443,14 +523,15 @@ impl Index {
 
     fn any_intersecting(
         &self,
-        registry: &Arc<Registry>,
         area: &BoundingBox,
         predicate: &impl Fn(&dyn EntityBase) -> bool,
     ) -> bool {
         let matches_slot = |slot: usize| {
             self.intersects(slot, area)
-                && registry
+                && self
+                    .entries
                     .get(slot)
+                    .and_then(Option::as_ref)
                     .is_some_and(|entity| predicate(entity.as_ref()))
         };
         if let Some(range) = CellRange::of(area, ENTITY_CELL_SIZE) {
@@ -472,7 +553,7 @@ impl Index {
                     }
                 }
             }
-        } else if (0..self.types.len()).any(matches_slot) {
+        } else if (0..self.entries.len()).any(matches_slot) {
             return true;
         }
         self.parts.iter().filter_map(Weak::upgrade).any(|part| {
@@ -481,16 +562,13 @@ impl Index {
         })
     }
 
-    fn has_other_intersecting(
-        &self,
-        registry: &Arc<Registry>,
-        area: &BoundingBox,
-        self_id: i32,
-    ) -> bool {
+    fn has_other_intersecting(&self, area: &BoundingBox, self_id: i32) -> bool {
         let matches_slot = |slot: usize| {
             self.intersects(slot, area)
-                && registry
+                && self
+                    .entries
                     .get(slot)
+                    .and_then(Option::as_ref)
                     .is_some_and(|entity| entity.get_entity().entity_id != self_id)
         };
         if let Some(range) = CellRange::of(area, ENTITY_CELL_SIZE) {
@@ -512,7 +590,7 @@ impl Index {
                     }
                 }
             }
-        } else if (0..self.types.len()).any(matches_slot) {
+        } else if (0..self.entries.len()).any(matches_slot) {
             return true;
         }
         self.parts.iter().filter_map(Weak::upgrade).any(|part| {
@@ -796,7 +874,56 @@ impl Drop for PendingUuidGuard<'_> {
 
 std::thread_local! {
     static ENTITY_SLOTS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    static ENTITY_ARCS: std::cell::RefCell<Vec<Arc<dyn EntityBase>>> = const { std::cell::RefCell::new(Vec::new()) };
     static PLAYER_SLOTS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct EntityArcGuard {
+    buf: Vec<Arc<dyn EntityBase>>,
+}
+
+impl EntityArcGuard {
+    fn take() -> Self {
+        let buf = ENTITY_ARCS.with(|cell| {
+            cell.try_borrow_mut().map_or_else(
+                |_| Vec::new(),
+                |mut slot| {
+                    let mut taken = std::mem::take(&mut *slot);
+                    taken.clear();
+                    taken
+                },
+            )
+        });
+        Self { buf }
+    }
+}
+
+impl std::ops::Deref for EntityArcGuard {
+    type Target = Vec<Arc<dyn EntityBase>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.buf
+    }
+}
+
+impl std::ops::DerefMut for EntityArcGuard {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.buf
+    }
+}
+
+impl Drop for EntityArcGuard {
+    fn drop(&mut self) {
+        let mut buf = std::mem::take(&mut self.buf);
+        buf.clear();
+        ENTITY_ARCS.with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut()
+                && buf.capacity() > slot.capacity()
+            {
+                *slot = buf;
+            }
+        });
+    }
 }
 
 struct SlotGuard {
@@ -862,6 +989,152 @@ impl EntityIndex {
     /// index sync performs a full rebuild instead of an incremental append.
     pub fn bump_epoch(&self) {
         self.epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Incrementally indexes newly appended entities from `prev_registry` -> `new_registry`
+    /// in O(added) without an O(N) `prefix_matches` scan when the index is already caught up.
+    pub fn append_from_rcu(&self, prev_registry: &Arc<Registry>, new_registry: &Arc<Registry>) {
+        let current_epoch = self.epoch.load(Ordering::Acquire);
+        let mut index = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current_epoch = self.epoch.load(Ordering::Acquire).max(current_epoch);
+        if index.matches(prev_registry, current_epoch) && new_registry.len() >= prev_registry.len()
+        {
+            let base = prev_registry.len();
+            let extra = new_registry.len() - base;
+            if extra > 0 {
+                index.entries.reserve(extra);
+                index.ptrs.reserve(extra);
+                index.slots.reserve(extra);
+                index.uuids.reserve(extra);
+                index.ranges.reserve(extra);
+                index.bounds.reserve(extra);
+                index.types.reserve(extra);
+                for registered in &new_registry[base..] {
+                    index.index_slot(registered);
+                }
+            }
+            index.indexed_len = new_registry.len();
+            index.registry = Arc::downgrade(new_registry);
+        }
+    }
+
+    /// Incrementally removes `entity_id` after `prev_registry` -> `new_registry` in O(1),
+    /// avoiding a full index rebuild. Returns `false` if the index was stale or had duplicate
+    /// UUIDs, in which case the caller should call [`Self::bump_epoch`].
+    #[must_use]
+    pub fn remove_from_rcu(
+        &self,
+        prev_registry: &Arc<Registry>,
+        new_registry: &Arc<Registry>,
+        entity_id: i32,
+    ) -> bool {
+        let current_epoch = self.epoch.load(Ordering::Acquire);
+        let mut index = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current_epoch = self.epoch.load(Ordering::Acquire).max(current_epoch);
+        if !index.matches(prev_registry, current_epoch) || index.has_duplicate_uuids {
+            return false;
+        }
+        let removed = index.remove_by_id(entity_id);
+        let expected_len = prev_registry.len().saturating_sub(usize::from(removed));
+        if new_registry.len() != expected_len {
+            return false;
+        }
+        index.registry = Arc::downgrade(new_registry);
+        index.indexed_len = new_registry.len();
+        if index.needs_compaction() {
+            index.rebuild(new_registry, current_epoch);
+        }
+        true
+    }
+
+    /// Immediately removes `entity_id` from spatial cells during a world tick so subsequent
+    /// queries (such as chain explosions) in the same tick skip already-removed entities.
+    pub fn mark_removed_in_tick(&self, entity_id: i32) {
+        let mut index = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !index.has_duplicate_uuids {
+            index.remove_by_id(entity_id);
+        }
+    }
+
+    /// Rebinds the index to `new_registry` after `flush_pending_entity_removals` without
+    /// rebuilding when every removed entity was already excised via [`Self::mark_removed_in_tick`].
+    #[must_use]
+    pub fn rebind_after_flush(
+        &self,
+        prev_registry: &Arc<Registry>,
+        new_registry: &Arc<Registry>,
+    ) -> bool {
+        let current_epoch = self.epoch.load(Ordering::Acquire);
+        let mut index = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current_epoch = self.epoch.load(Ordering::Acquire).max(current_epoch);
+        if !index.matches(prev_registry, current_epoch)
+            || index.has_duplicate_uuids
+            || index.live_count != new_registry.len()
+        {
+            return false;
+        }
+        index.registry = Arc::downgrade(new_registry);
+        index.indexed_len = new_registry.len();
+        if index.needs_compaction() {
+            index.rebuild(new_registry, current_epoch);
+        }
+        true
+    }
+
+    /// Collects bounding boxes of solid/collidable entities overlapping `area` for `caller`,
+    /// returning immediately when the world contains no potentially collidable entities
+    /// (boats, rafts, shulkers, happy ghasts, cushions).
+    pub fn collect_entity_collisions(
+        &self,
+        registry: &Arc<Registry>,
+        area: &BoundingBox,
+        self_id: i32,
+        caller: &dyn EntityBase,
+        out: &mut Vec<BoundingBox>,
+    ) {
+        let candidates: Vec<Arc<dyn EntityBase>> = self.with_index(registry, |index| {
+            if index.collidables.is_empty() {
+                return Vec::new();
+            }
+            let mut matched = Vec::new();
+            for &slot in &index.collidables {
+                if index.intersects(slot, area)
+                    && let Some(entity) = index.entries[slot].as_ref()
+                {
+                    let other = entity.get_entity();
+                    if other.entity_id != self_id && !other.is_removed() {
+                        matched.push(Arc::clone(entity));
+                    }
+                }
+            }
+            matched
+        });
+        if candidates.is_empty() {
+            return;
+        }
+        let self_entity = caller.get_entity();
+        for entity in candidates {
+            let other = entity.get_entity();
+            crate::world::entity_islands::check_reached(other.entity_id);
+            if !entity.is_spectator()
+                && entity.is_collidable(Some(caller))
+                && !self_entity.is_passenger_of_same_vehicle(other)
+            {
+                out.push(other.bounding_box.load());
+            }
+        }
     }
 
     /// Atomically reserves `uuid` if neither another pending registration nor `is_taken` owns it.
@@ -933,9 +1206,7 @@ impl EntityIndex {
         }) {
             return true;
         }
-        self.with_index(entities, |index| {
-            index.any_intersecting(entities, bb, &predicate)
-        })
+        self.with_index(entities, |index| index.any_intersecting(bb, &predicate))
     }
 
     /// Read-only zero-allocation broad-phase check returning `true` on the first intersecting
@@ -948,9 +1219,7 @@ impl EntityIndex {
         bb: BoundingBox,
         self_id: i32,
     ) -> bool {
-        if self.with_index(entities, |index| {
-            index.has_other_intersecting(entities, &bb, self_id)
-        }) {
+        if self.with_index(entities, |index| index.has_other_intersecting(&bb, self_id)) {
             return true;
         }
         self.with_players(players, |index| {
@@ -1002,25 +1271,35 @@ impl EntityIndex {
         query(&index)
     }
 
+    #[expect(clippy::needless_pass_by_value)]
     pub fn query(
         &self,
         registry: Arc<Registry>,
         area: BoundingBox,
     ) -> impl Iterator<Item = Arc<dyn EntityBase>> + use<> {
-        let (slots, parts) = self.with_index(&registry, |index| {
-            let slots = index.intersecting_slots(&area, |_| true);
-            let parts: Vec<_> = index
-                .parts
-                .iter()
-                .filter_map(Weak::upgrade)
-                .filter(|part| part.get_entity().bounding_box.load().intersects(&area))
-                .collect();
-            (slots, parts)
+        let mut slots = SlotGuard::take(&ENTITY_SLOTS);
+        let (matched, parts) = self.with_index(&registry, |index| {
+            index.collect_intersecting_slots(&area, |_| true, &mut slots);
+            let mut matched = Vec::with_capacity(slots.len());
+            for &slot in slots.iter() {
+                if let Some(entity) = index.entries[slot].as_ref() {
+                    matched.push(Arc::clone(entity));
+                }
+            }
+            let parts: Vec<_> = if index.parts.is_empty() {
+                Vec::new()
+            } else {
+                index
+                    .parts
+                    .iter()
+                    .filter_map(Weak::upgrade)
+                    .filter(|part| part.get_entity().bounding_box.load().intersects(&area))
+                    .collect()
+            };
+            (matched, parts)
         });
-        slots
-            .into_iter()
-            .map(move |slot| registry[slot].clone())
-            .chain(parts)
+        drop(slots);
+        matched.into_iter().chain(parts)
     }
 
     pub(in crate::world) fn part_by_id(
@@ -1038,24 +1317,44 @@ impl EntityIndex {
     }
 
     /// Like [`Self::query`], limited to entity types that pass `matches`.
+    #[expect(clippy::needless_pass_by_value)]
     pub fn query_types<F: Fn(&'static EntityType) -> bool>(
         &self,
         registry: Arc<Registry>,
         area: BoundingBox,
         matches: F,
     ) -> impl Iterator<Item = Arc<dyn EntityBase>> + use<F> {
-        let slots = self.with_index(&registry, |index| index.intersecting_slots(&area, matches));
-        slots.into_iter().map(move |slot| registry[slot].clone())
+        let mut slots = SlotGuard::take(&ENTITY_SLOTS);
+        let matched = self.with_index(&registry, |index| {
+            index.collect_intersecting_slots(&area, matches, &mut slots);
+            let mut matched = Vec::with_capacity(slots.len());
+            for &slot in slots.iter() {
+                if let Some(entity) = index.entries[slot].as_ref() {
+                    matched.push(Arc::clone(entity));
+                }
+            }
+            matched
+        });
+        drop(slots);
+        matched.into_iter()
     }
 
     fn intersecting_entities(
         &self,
         registry: &Arc<Registry>,
         area: &BoundingBox,
-        slots_out: &mut Vec<usize>,
+        entities_out: &mut Vec<Arc<dyn EntityBase>>,
     ) -> Vec<Arc<dyn EntityBase>> {
+        let mut slots = SlotGuard::take(&ENTITY_SLOTS);
         self.with_index(registry, |index| {
-            index.collect_intersecting_slots(area, |_| true, slots_out);
+            index.collect_intersecting_slots(area, |_| true, &mut slots);
+            entities_out.clear();
+            entities_out.reserve(slots.len());
+            for &slot in slots.iter() {
+                if let Some(entity) = index.entries[slot].as_ref() {
+                    entities_out.push(Arc::clone(entity));
+                }
+            }
             if index.parts.is_empty() {
                 Vec::new()
             } else {
@@ -1080,22 +1379,65 @@ impl EntityIndex {
         });
     }
 
+    /// Collects non-player entities (and multipart sub-entities) whose bounds intersect `area`
+    /// and whose position is within `radius_sq` of `center`, in registry order, filtering before
+    /// cloning `Arc`s so entities outside the explosion sphere incur zero refcount traffic.
+    pub fn collect_entities_in_sphere(
+        &self,
+        registry: &Arc<Registry>,
+        area: &BoundingBox,
+        center: &pumpkin_util::math::vector3::Vector3<f64>,
+        radius_sq: f64,
+        exclude_entity_id: Option<i32>,
+        out: &mut Vec<(Arc<dyn EntityBase>, f64)>,
+    ) {
+        let mut slots = SlotGuard::take(&ENTITY_SLOTS);
+        self.with_index(registry, |index| {
+            index.collect_intersecting_slots(area, |_| true, &mut slots);
+            for &slot in slots.iter() {
+                if let Some(entity) = index.entries[slot].as_ref() {
+                    let base = entity.get_entity();
+                    if base.is_removed() || exclude_entity_id == Some(base.entity_id) {
+                        continue;
+                    }
+                    let dist_sq = base.pos.load().squared_distance_to_vec(center);
+                    if dist_sq <= radius_sq {
+                        out.push((Arc::clone(entity), dist_sq));
+                    }
+                }
+            }
+            if !index.parts.is_empty() {
+                for part in index.parts.iter().filter_map(Weak::upgrade) {
+                    let base = part.get_entity();
+                    if base.is_removed()
+                        || exclude_entity_id == Some(base.entity_id)
+                        || !base.bounding_box.load().intersects(area)
+                    {
+                        continue;
+                    }
+                    let dist_sq = base.pos.load().squared_distance_to_vec(center);
+                    if dist_sq <= radius_sq {
+                        out.push((part, dist_sq));
+                    }
+                }
+            }
+        });
+    }
+
     /// Visits non-player entities (and multipart sub-entities) whose bounds intersect `area`, in
-    /// registry order, without cloning their `Arc`s.
+    /// registry order, using a thread-local buffer to avoid heap allocation.
     pub fn visit_entities_in_box(
         &self,
         registry: &Arc<Registry>,
         area: &BoundingBox,
         mut f: impl FnMut(&Arc<dyn EntityBase>),
     ) {
-        let mut slots = SlotGuard::take(&ENTITY_SLOTS);
-        let parts = self.intersecting_entities(registry, area, &mut slots);
-        for &slot in slots.iter() {
-            if let Some(entity) = registry.get(slot) {
-                f(entity);
-            }
+        let mut matched = EntityArcGuard::take();
+        let parts = self.intersecting_entities(registry, area, &mut matched);
+        for entity in matched.iter() {
+            f(entity);
         }
-        drop(slots);
+        drop(matched);
         for part in &parts {
             f(part);
         }
@@ -1118,23 +1460,23 @@ impl EntityIndex {
         }
     }
 
-    /// Runs `f` with the intersecting non-player entity slots, multipart sub-entities, and player
+    /// Runs `f` with the intersecting non-player entities, multipart sub-entities, and player
     /// slots after releasing all index locks.
     pub(crate) fn with_intersecting_all<R>(
         &self,
         entities: &Arc<Registry>,
         players: &Arc<PlayerRegistry>,
         area: &BoundingBox,
-        f: impl FnOnce(&mut Vec<usize>, Vec<Arc<dyn EntityBase>>, &mut Vec<usize>) -> R,
+        f: impl FnOnce(&mut Vec<Arc<dyn EntityBase>>, Vec<Arc<dyn EntityBase>>, &mut Vec<usize>) -> R,
     ) -> R {
-        let mut entity_slots = SlotGuard::take(&ENTITY_SLOTS);
+        let mut matched = EntityArcGuard::take();
         let mut player_slots = SlotGuard::take(&PLAYER_SLOTS);
-        let parts = self.intersecting_entities(entities, area, &mut entity_slots);
+        let parts = self.intersecting_entities(entities, area, &mut matched);
         self.intersecting_players(players, area, &mut player_slots);
-        f(&mut entity_slots, parts, &mut player_slots)
+        f(&mut matched, parts, &mut player_slots)
     }
 
-    /// Runs `f` with up to `limit` intersecting non-clutter non-player entity slots, multipart
+    /// Runs `f` with up to `limit` intersecting non-clutter non-player entities, multipart
     /// sub-entities, and player slots after releasing all index locks.
     ///
     /// When `limit == usize::MAX`, falls back to [`Self::with_intersecting_all`].
@@ -1144,19 +1486,27 @@ impl EntityIndex {
         players: &Arc<PlayerRegistry>,
         area: &BoundingBox,
         limit: usize,
-        f: impl FnOnce(&mut Vec<usize>, Vec<Arc<dyn EntityBase>>, &mut Vec<usize>) -> R,
+        f: impl FnOnce(&mut Vec<Arc<dyn EntityBase>>, Vec<Arc<dyn EntityBase>>, &mut Vec<usize>) -> R,
     ) -> R {
         if limit == usize::MAX {
             return self.with_intersecting_all(entities, players, area, f);
         }
         let mut entity_slots = SlotGuard::take(&ENTITY_SLOTS);
+        let mut matched = EntityArcGuard::take();
         let mut player_slots = SlotGuard::take(&PLAYER_SLOTS);
         let parts = self.with_index(entities, |index| {
             index.collect_intersecting_push_slots(area, limit, &mut entity_slots);
-            if index.parts.is_empty() || entity_slots.len() >= limit {
+            matched.clear();
+            matched.reserve(entity_slots.len());
+            for &slot in entity_slots.iter() {
+                if let Some(entity) = index.entries[slot].as_ref() {
+                    matched.push(Arc::clone(entity));
+                }
+            }
+            if index.parts.is_empty() || matched.len() >= limit {
                 Vec::new()
             } else {
-                let remaining = limit - entity_slots.len();
+                let remaining = limit - matched.len();
                 index
                     .parts
                     .iter()
@@ -1166,13 +1516,14 @@ impl EntityIndex {
                     .collect()
             }
         });
-        let remaining = limit.saturating_sub(entity_slots.len().saturating_add(parts.len()));
+        drop(entity_slots);
+        let remaining = limit.saturating_sub(matched.len().saturating_add(parts.len()));
         if remaining > 0 {
             self.with_players(players, |index| {
                 index.collect_intersecting_push_slots(area, remaining, &mut player_slots);
             });
         }
-        f(&mut entity_slots, parts, &mut player_slots)
+        f(&mut matched, parts, &mut player_slots)
     }
 
     pub fn query_players(
@@ -1194,20 +1545,22 @@ impl EntityIndex {
         self.with_index(registry, |index| !index.listeners.is_empty())
     }
 
+    #[expect(clippy::needless_pass_by_value)]
     pub fn listeners(
         &self,
         registry: Arc<Registry>,
         area: BoundingBox,
     ) -> impl Iterator<Item = Arc<dyn EntityBase>> + use<> {
-        let slots: Vec<usize> = self.with_index(&registry, |index| {
+        let matched: Vec<Arc<dyn EntityBase>> = self.with_index(&registry, |index| {
             index
                 .listeners
                 .iter()
                 .copied()
                 .filter(|&slot| index.intersects(slot, &area))
+                .filter_map(|slot| index.entries[slot].clone())
                 .collect()
         });
-        slots.into_iter().map(move |slot| registry[slot].clone())
+        matched.into_iter()
     }
 
     /// Returns whether `uuid` is registered in either the entity or player registry in O(1).
@@ -1220,22 +1573,28 @@ impl EntityIndex {
     ) -> bool {
         self.with_index(entities, |index| {
             index.uuids.get(&uuid).is_some_and(|&slot| {
-                entities
+                index
+                    .entries
                     .get(slot)
+                    .and_then(Option::as_ref)
                     .is_some_and(|e| !e.get_entity().is_removed())
             })
         }) || self.with_players(players, |index| index.uuids.contains_key(&uuid))
     }
 
     pub fn by_id(&self, registry: &Arc<Registry>, id: i32) -> Option<Arc<dyn EntityBase>> {
-        let slot = self.with_index(registry, |index| index.slots.get(&id).copied())?;
-        Some(registry[slot].clone())
+        self.with_index(registry, |index| {
+            let slot = index.slots.get(&id).copied()?;
+            index.entries[slot].clone()
+        })
     }
 
     /// The first entity with `uuid` in registry order, without a scan.
     pub fn by_uuid(&self, registry: &Arc<Registry>, uuid: Uuid) -> Option<Arc<dyn EntityBase>> {
-        let slot = self.with_index(registry, |index| index.uuids.get(&uuid).copied())?;
-        Some(registry[slot].clone())
+        self.with_index(registry, |index| {
+            let slot = index.uuids.get(&uuid).copied()?;
+            index.entries[slot].clone()
+        })
     }
 
     pub fn player_by_id(&self, registry: &Arc<PlayerRegistry>, id: i32) -> Option<Arc<Player>> {
@@ -1751,14 +2110,17 @@ mod tests {
         let limit = 40;
         let (found_len, unique_len, has_clutter) = world
             .entity_index
-            .with_intersecting_push_capped(&entities, &players, &area, limit, |slots, parts, ps| {
-                let seen: FxHashSet<usize> = slots.iter().copied().collect();
-                let clutter = slots
+            .with_intersecting_push_capped(&entities, &players, &area, limit, |matched, parts, ps| {
+                let seen: FxHashSet<i32> = matched
                     .iter()
-                    .any(|&slot| entities[slot].get_entity().entity_type == &EntityType::ITEM);
+                    .map(|e| e.get_entity().entity_id)
+                    .collect();
+                let clutter = matched
+                    .iter()
+                    .any(|e| e.get_entity().entity_type == &EntityType::ITEM);
                 assert!(parts.is_empty());
                 assert!(ps.is_empty());
-                (slots.len(), seen.len(), clutter)
+                (matched.len(), seen.len(), clutter)
             });
         assert_eq!(found_len, limit);
         assert_eq!(unique_len, limit);

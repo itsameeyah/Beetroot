@@ -304,7 +304,23 @@ struct WorldTickGuard<'a>(&'a World);
 impl Drop for WorldTickGuard<'_> {
     fn drop(&mut self) {
         self.0.in_world_tick.store(false, Ordering::SeqCst);
-        self.0.flush_pending_entity_removals();
+        if self.0.batch_removal_depth.load(Ordering::SeqCst) == 0 {
+            self.0.flush_pending_entity_removals();
+        }
+    }
+}
+
+/// Defers `world.entities` RCU compaction until dropped so bulk removals (like `/kill @e`)
+/// run in O(N) instead of O(N²).
+pub(crate) struct EntityRemovalBatchGuard<'a>(&'a World);
+
+impl Drop for EntityRemovalBatchGuard<'_> {
+    fn drop(&mut self) {
+        if self.0.batch_removal_depth.fetch_sub(1, Ordering::SeqCst) == 1
+            && !self.0.in_world_tick.load(Ordering::SeqCst)
+        {
+            self.0.flush_pending_entity_removals();
+        }
     }
 }
 
@@ -418,6 +434,7 @@ pub struct World {
     synced_block_event_queue: std::sync::Mutex<RingSet<BlockEvent, FxBuildHasher>>,
     handling_tick: std::sync::atomic::AtomicBool,
     in_world_tick: std::sync::atomic::AtomicBool,
+    batch_removal_depth: std::sync::atomic::AtomicUsize,
     pending_entity_removals: std::sync::atomic::AtomicBool,
     bedrock_player_count: std::sync::atomic::AtomicUsize,
     chunk_send_cursor: std::sync::atomic::AtomicUsize,
@@ -461,6 +478,8 @@ pub struct World {
     /// Scheduled and random tick buffers, reused every tick.
     tick_data: std::sync::Mutex<pumpkin_world::level::TickData>,
     pub(crate) navigation_change_sequence: std::sync::atomic::AtomicU64,
+    /// Monotonically incremented whenever a loaded block state actually changes.
+    pub(crate) block_mutation_epoch: std::sync::atomic::AtomicU64,
     /// Entities spawned by ticking entities, with their sequential order.
     tick_spawns: std::sync::Mutex<Vec<(u64, i32)>>,
     active_chunk_tracker: std::sync::Mutex<ActiveChunkTracker>,
@@ -663,6 +682,7 @@ impl World {
             synced_block_event_queue: std::sync::Mutex::new(RingSet::default()),
             handling_tick: std::sync::atomic::AtomicBool::new(false),
             in_world_tick: std::sync::atomic::AtomicBool::new(false),
+            batch_removal_depth: std::sync::atomic::AtomicUsize::new(0),
             pending_entity_removals: std::sync::atomic::AtomicBool::new(false),
             bedrock_player_count: std::sync::atomic::AtomicUsize::new(0),
             chunk_send_cursor: std::sync::atomic::AtomicUsize::new(0),
@@ -693,6 +713,7 @@ impl World {
             active_chunks_list: ArcSwap::new(Arc::new(Vec::new())),
             tick_data: std::sync::Mutex::default(),
             navigation_change_sequence: std::sync::atomic::AtomicU64::new(0),
+            block_mutation_epoch: std::sync::atomic::AtomicU64::new(0),
             tick_spawns: std::sync::Mutex::new(Vec::new()),
             active_chunk_tracker: std::sync::Mutex::new(ActiveChunkTracker::default()),
             pending_forced_entity_chunks: std::sync::Mutex::new(FxHashSet::default()),
@@ -5852,15 +5873,105 @@ impl World {
         // serialized at once (which would double it on the next reload).
         self.spawn_state.load().add_entity(self, entity.as_ref());
         self.entity_tracker.add_entity(&entity, self);
-        self.entities.rcu(|current_entities| {
+        let mut installed: Option<Arc<Vec<Arc<dyn EntityBase>>>> = None;
+        let prev = self.entities.rcu(|current_entities| {
             let mut new_entities = (**current_entities).clone();
             new_entities.push(entity.clone());
-            new_entities
+            let next = Arc::new(new_entities);
+            installed = Some(Arc::clone(&next));
+            next
         });
+        if let Some(updated) = installed {
+            self.entity_index.append_from_rcu(&prev, &updated);
+        }
         drop(pending_guard);
         self.record_tick_spawn(base_entity.entity_id);
         self.add_pending_riders(&entity);
         true
+    }
+
+    /// Spawns a batch of entities with a single `entities.rcu` Vec clone and a single
+    /// incremental `EntityIndex` append, eliminating O(N²) entity-list cloning during
+    /// mass TNT explosions and multi-drop bursts.
+    pub(crate) fn spawn_entities_batch(self: &Arc<Self>, batch: Vec<Arc<dyn EntityBase>>) {
+        if batch.is_empty() {
+            return;
+        }
+        if batch.len() == 1 {
+            if let Some(entity) = batch.into_iter().next() {
+                self.spawn_entity(entity);
+            }
+            return;
+        }
+
+        let server = self.server.upgrade();
+        let mut accepted: Vec<Arc<dyn EntityBase>> = Vec::with_capacity(batch.len());
+        let mut pending_guards = Vec::with_capacity(batch.len());
+        let entities_snap = self.entities.load();
+        let players_snap = self.players.load();
+
+        for entity in batch {
+            let base_entity = entity.get_entity();
+            if base_entity.removed.load(Ordering::Acquire) {
+                continue;
+            }
+            if let Some(ref srv) = server {
+                let event = srv.plugin_manager.fire_blocking(
+                    srv,
+                    crate::plugin::api::events::entity::entity_spawn::EntitySpawnEvent::new(
+                        base_entity.entity_id,
+                        base_entity.entity_type.id.to_string(),
+                        base_entity.pos.load(),
+                        self.clone(),
+                    ),
+                );
+                if event.cancelled {
+                    continue;
+                }
+            }
+            let Some(guard) = self
+                .entity_index
+                .try_claim_entity_uuid(base_entity.entity_uuid, || {
+                    self.entity_index.contains_uuid(
+                        &entities_snap,
+                        &players_snap,
+                        base_entity.entity_uuid,
+                    )
+                })
+            else {
+                continue;
+            };
+            entity.init_data_tracker();
+            pending_guards.push(guard);
+            accepted.push(entity);
+        }
+
+        if accepted.is_empty() {
+            return;
+        }
+
+        let spawn_state = self.spawn_state.load();
+        for entity in &accepted {
+            spawn_state.add_entity(self, entity.as_ref());
+            self.entity_tracker.add_entity(entity, self);
+        }
+        let mut installed: Option<Arc<Vec<Arc<dyn EntityBase>>>> = None;
+        let prev = self.entities.rcu(|current_entities| {
+            let mut new_entities = Vec::with_capacity(current_entities.len() + accepted.len());
+            new_entities.extend_from_slice(current_entities);
+            new_entities.extend(accepted.iter().cloned());
+            let next = Arc::new(new_entities);
+            installed = Some(Arc::clone(&next));
+            next
+        });
+        if let Some(updated) = installed {
+            self.entity_index.append_from_rcu(&prev, &updated);
+        }
+        drop(pending_guards);
+        for entity in &accepted {
+            self.record_tick_spawn(entity.get_entity().entity_id);
+            self.add_pending_riders(entity);
+        }
     }
 
     pub fn remove_entity(&self, entity: &dyn EntityBase) {
@@ -5872,16 +5983,36 @@ impl World {
         self.remove_entity_with_reason(entity, RemovalReason::Discarded)
     }
 
+    pub(crate) fn batch_entity_removals(&self) -> EntityRemovalBatchGuard<'_> {
+        self.batch_removal_depth.fetch_add(1, Ordering::SeqCst);
+        EntityRemovalBatchGuard(self)
+    }
+
+    fn is_deferring_entity_removals(&self) -> bool {
+        self.in_world_tick.load(Ordering::SeqCst)
+            || self.batch_removal_depth.load(Ordering::SeqCst) > 0
+    }
+
     fn flush_pending_entity_removals(&self) {
         if self.pending_entity_removals.swap(false, Ordering::SeqCst) {
-            self.entities.rcu(|current_entities| {
-                current_entities
-                    .iter()
-                    .filter(|e| !e.get_entity().is_removed())
-                    .cloned()
-                    .collect::<Vec<_>>()
+            let mut installed: Option<Arc<Vec<Arc<dyn EntityBase>>>> = None;
+            let prev = self.entities.rcu(|current_entities| {
+                let next = Arc::new(
+                    current_entities
+                        .iter()
+                        .filter(|e| !e.get_entity().is_removed())
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                );
+                installed = Some(Arc::clone(&next));
+                next
             });
-            self.entity_index.bump_epoch();
+            let rebound = installed
+                .as_ref()
+                .is_some_and(|updated| self.entity_index.rebind_after_flush(&prev, updated));
+            if !rebound {
+                self.entity_index.bump_epoch();
+            }
         }
     }
 
@@ -5920,18 +6051,41 @@ impl World {
 
         self.spawn_state.load().remove_entity(self, entity);
         self.entity_tracker.remove_entity(entity, self);
-        if self.in_world_tick.load(Ordering::SeqCst) {
+        if self.is_deferring_entity_removals() {
+            self.entity_index
+                .mark_removed_in_tick(base_entity.entity_id);
             self.pending_entity_removals.store(true, Ordering::SeqCst);
-            if !self.in_world_tick.load(Ordering::SeqCst) {
+            if !self.is_deferring_entity_removals() {
                 self.flush_pending_entity_removals();
             }
         } else {
-            self.entities.rcu(|current_entities| {
-                let mut new_entities = (**current_entities).clone();
-                new_entities.retain(|e| e.get_entity().entity_id != base_entity.entity_id);
-                new_entities
+            let target_id = base_entity.entity_id;
+            let mut installed: Option<Arc<Vec<Arc<dyn EntityBase>>>> = None;
+            let prev = self.entities.rcu(|current_entities| {
+                let slice = current_entities.as_slice();
+                let new_entities = slice
+                    .iter()
+                    .position(|e| e.get_entity().entity_id == target_id)
+                    .map_or_else(
+                        || slice.to_vec(),
+                        |pos| {
+                            let mut v = Vec::with_capacity(slice.len() - 1);
+                            v.extend_from_slice(&slice[..pos]);
+                            v.extend_from_slice(&slice[pos + 1..]);
+                            v
+                        },
+                    );
+                let next = Arc::new(new_entities);
+                installed = Some(Arc::clone(&next));
+                next
             });
-            self.entity_index.bump_epoch();
+            let updated_ok = installed.as_ref().is_some_and(|updated| {
+                self.entity_index
+                    .remove_from_rcu(&prev, updated, target_id)
+            });
+            if !updated_ok {
+                self.entity_index.bump_epoch();
+            }
         }
         if let Some(mob) = entity.get_mob() {
             mob.get_mob_entity().finish_removal(mob);
@@ -6281,8 +6435,11 @@ impl World {
                     },
                 )?;
                 // Mark chunk dirty if it isn't already
-                if replaced_block_state_id != block_state_id && !chunk.is_dirty() {
-                    chunk.mark_dirty(true);
+                if replaced_block_state_id != block_state_id {
+                    self.block_mutation_epoch.fetch_add(1, Ordering::Relaxed);
+                    if !chunk.is_dirty() {
+                        chunk.mark_dirty(true);
+                    }
                 }
                 Some(BlockChange {
                     previous: replaced_block_state_id,
@@ -7080,6 +7237,9 @@ impl World {
     /// Close container screens for all players who have a container open at the given block position.
     pub fn close_container_screens_at(&self, position: &BlockPos) {
         let players = self.players.load();
+        if players.is_empty() {
+            return;
+        }
         for player in players.iter() {
             if player.open_container_pos.load() == Some(*position) {
                 player.close_handled_screen();
@@ -7120,6 +7280,50 @@ impl World {
     pub fn get_block(&self, position: &BlockPos) -> &'static Block {
         self.get_block_state_id_if_loaded(position)
             .map_or(&Block::AIR, Block::from_state_id)
+    }
+
+    #[must_use]
+    pub fn is_block_box_all_air(&self, min: BlockPos, max: BlockPos) -> bool {
+        if min.0.x > max.0.x || min.0.y > max.0.y || min.0.z > max.0.z {
+            return true;
+        }
+        let min_y = self.get_bottom_y();
+        let max_y = self.get_top_y();
+        if max.0.y < min_y || min.0.y > max_y {
+            return true;
+        }
+        let clamped_min_y = min.0.y.max(min_y);
+        let clamped_max_y = max.0.y.min(max_y);
+        let c_min_x = min.0.x >> 4;
+        let c_max_x = max.0.x >> 4;
+        let c_min_z = min.0.z >> 4;
+        let c_max_z = max.0.z >> 4;
+        if c_min_x == c_max_x && c_min_z == c_max_z {
+            return self
+                .level
+                .read_chunk_sync(&Vector2::new(c_min_x, c_min_z), |chunk| {
+                    chunk
+                        .section
+                        .is_y_range_only_air(clamped_min_y, clamped_max_y)
+                })
+                .unwrap_or(true);
+        }
+        for cz in c_min_z..=c_max_z {
+            for cx in c_min_x..=c_max_x {
+                let all_air = self
+                    .level
+                    .read_chunk_sync(&Vector2::new(cx, cz), |chunk| {
+                        chunk
+                            .section
+                            .is_y_range_only_air(clamped_min_y, clamped_max_y)
+                    })
+                    .unwrap_or(true);
+                if !all_air {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     #[must_use]

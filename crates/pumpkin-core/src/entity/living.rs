@@ -2529,7 +2529,7 @@ impl LivingEntity {
             &players,
             entity_bb,
             query_limit,
-            |entity_slots, mut parts, player_slots| {
+            |matched_entities, mut parts, player_slots| {
                 let mut keep = |entity: &dyn EntityBase| {
                     let entity_ref = entity.get_entity();
                     crate::world::entity_islands::check_reached(entity_ref.entity_id);
@@ -2547,13 +2547,12 @@ impl LivingEntity {
                     is_allowed_by_team_rules(own.as_ref(), entity.get_team().as_ref())
                 };
 
-                entity_slots
-                    .retain(|&slot| entities.get(slot).is_some_and(|e| keep(e.as_ref())));
+                matched_entities.retain(|e| keep(e.as_ref()));
                 parts.retain(|part| keep(part.as_ref()));
                 player_slots
                     .retain(|&slot| players.get(slot).is_some_and(|p| keep(p.as_ref())));
 
-                let pushable_len = entity_slots.len() + parts.len() + player_slots.len();
+                let pushable_len = matched_entities.len() + parts.len() + player_slots.len();
                 if pushable_len == 0 {
                     return;
                 }
@@ -2563,9 +2562,9 @@ impl LivingEntity {
                     && pushable_len as i64 > max_cramming - 1
                     && rand::random::<u32>().is_multiple_of(4)
                 {
-                    let count = entity_slots
+                    let count = matched_entities
                         .iter()
-                        .filter(|&&slot| entities.get(slot).is_some_and(|e| !e.is_passenger()))
+                        .filter(|e| !e.is_passenger())
                         .count()
                         + parts.iter().filter(|part| !part.is_passenger()).count()
                         + player_slots
@@ -2578,7 +2577,7 @@ impl LivingEntity {
                 }
 
                 let mut collisions = 0usize;
-                for entity in entity_slots.iter().filter_map(|&slot| entities.get(slot)) {
+                for entity in matched_entities.iter() {
                     if max_collisions > 0 && collisions >= max_collisions {
                         return;
                     }

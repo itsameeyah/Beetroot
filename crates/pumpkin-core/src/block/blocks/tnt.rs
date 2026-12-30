@@ -199,7 +199,7 @@ impl BlockBehaviour for TNTBlock {
         let fuse = TNTEntity::random_short_fuse(TNTEntity::DEFAULT_FUSE);
         let owner = args.explosion.indirect_source().map(EntityBase::get_entity);
         let tnt = TNTEntity::primed(args.world, args.position, fuse, owner);
-        args.world.spawn_entity(tnt);
+        args.explosion.queue_spawn(args.world, tnt);
     }
 
     fn should_drop_items_on_explosion(&self) -> bool {

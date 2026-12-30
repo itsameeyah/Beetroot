@@ -3129,16 +3129,15 @@ impl Entity {
         caller: &dyn EntityBase,
     ) -> Vec<BoundingBox> {
         let mut collisions = Vec::new();
-        for entity in self.world.load().get_all_at_box(test_area) {
-            let other = entity.get_entity();
-            if other.entity_id != self.entity_id
-                && !entity.is_spectator()
-                && entity.is_collidable(Some(caller))
-                && !self.is_passenger_of_same_vehicle(other)
-            {
-                collisions.push(other.bounding_box.load());
-            }
-        }
+        let world = self.world.load();
+        let entities = world.entities.load();
+        world.entity_index.collect_entity_collisions(
+            &entities,
+            test_area,
+            self.entity_id,
+            caller,
+            &mut collisions,
+        );
         collisions
     }
 
@@ -3444,6 +3443,9 @@ impl Entity {
 
         let min = aabb.min_block_pos();
         let max = aabb.max_block_pos();
+        if world.is_block_box_all_air(min, max) {
+            return false;
+        }
 
         let eye_height = self.get_eye_height();
         let eye_width = f64::from(self.width()) * 0.8;
@@ -3572,6 +3574,13 @@ impl Entity {
         let max = bounding_box.max_block_pos();
 
         let world = self.world.load();
+        if world.is_block_box_all_air(min, max) {
+            self.water_height.store(0.0);
+            self.touching_water.store(false, Ordering::SeqCst);
+            self.lava_height.store(0.0);
+            self.touching_lava.store(false, Ordering::SeqCst);
+            return Vec::new();
+        }
 
         for x in min.0.x..=max.0.x {
             for y in min.0.y..=max.0.y {

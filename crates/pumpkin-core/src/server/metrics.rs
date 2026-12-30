@@ -61,6 +61,17 @@ impl BandwidthTracker {
         }
     }
 
+    /// Returns milliseconds elapsed since the last bandwidth sample (or `u64::MAX` before the
+    /// first sample).
+    #[must_use]
+    pub fn elapsed_since_sample_ms(&self) -> u64 {
+        let prev_ms = self.last_sample_ms.load(Ordering::Relaxed);
+        if prev_ms == 0 {
+            return u64::MAX;
+        }
+        current_time_ms().saturating_sub(prev_ms)
+    }
+
     /// Computes delta bytes over elapsed milliseconds and updates cached rates.
     pub fn sample(&self) {
         let now_ms = current_time_ms();

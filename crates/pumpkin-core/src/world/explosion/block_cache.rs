@@ -12,6 +12,13 @@ use pumpkin_world::world::BlockAccessor;
 
 use crate::world::World;
 
+/// A loaded chunk cached for an explosion, together with its snapshot non-air section bitmask.
+struct CachedExplosionChunk {
+    chunk: Arc<ChunkData>,
+    /// `(min_y, section_count, non_air_mask)` when `section_count <= 64`.
+    non_air_mask: Option<(i32, usize, u64)>,
+}
+
 /// The loaded chunks around an explosion, looked up once. Its rays and exposure checks read
 /// blocks through them instead of finding the chunk in the level for every block.
 pub(super) struct ExplosionChunks<'w> {
@@ -20,7 +27,7 @@ pub(super) struct ExplosionChunks<'w> {
     min_z: i32,
     width: i32,
     depth: i32,
-    chunks: Vec<Option<Arc<ChunkData>>>,
+    chunks: Vec<Option<CachedExplosionChunk>>,
     cache: Option<BlockCache>,
 }
 
@@ -35,21 +42,38 @@ struct BlockCache {
     stamp: AtomicU32,
 }
 
+use std::cell::RefCell;
+
+thread_local! {
+    static REUSED_BLOCK_CACHE: RefCell<Option<BlockCache>> = const { RefCell::new(None) };
+}
+
 impl BlockCache {
     /// Cubes past this side read the chunks directly, rather than allocate a large cube.
     const MAX_SIDE: i32 = 64;
 
-    fn new(center: Vector3<f64>, radius: f64) -> Option<Self> {
+    fn take_or_new(center: Vector3<f64>, radius: f64) -> Option<Self> {
         let radius = radius.ceil() as i32;
         let side = 2 * radius + 1;
         if side > Self::MAX_SIDE {
             return None;
         }
         let at = |v: f64| v.floor() as i32 - radius;
+        let origin = [at(center.x), at(center.y), at(center.z)];
+        let needed = (side * side * side) as usize;
+        if let Some(mut cached) =
+            REUSED_BLOCK_CACHE.with(|cell| cell.try_borrow_mut().ok().and_then(|mut g| g.take()))
+            && cached.cells.len() == needed
+        {
+            cached.origin = origin;
+            cached.side = side;
+            cached.next_pass();
+            return Some(cached);
+        }
         Some(Self {
-            origin: [at(center.x), at(center.y), at(center.z)],
+            origin,
             side,
-            cells: (0..side * side * side).map(|_| AtomicU32::new(0)).collect(),
+            cells: (0..needed).map(|_| AtomicU32::new(0)).collect(),
             stamp: AtomicU32::new(1),
         })
     }
@@ -79,6 +103,18 @@ impl BlockCache {
     }
 }
 
+impl Drop for ExplosionChunks<'_> {
+    fn drop(&mut self) {
+        if let Some(cache) = self.cache.take() {
+            REUSED_BLOCK_CACHE.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    *guard = Some(cache);
+                }
+            });
+        }
+    }
+}
+
 impl<'w> ExplosionChunks<'w> {
     /// The chunks within `radius` blocks of `center`, horizontally.
     pub(super) fn around(world: &'w World, center: Vector3<f64>, radius: f64) -> Self {
@@ -89,11 +125,17 @@ impl<'w> ExplosionChunks<'w> {
         let mut chunks = Vec::with_capacity((width * depth).max(0) as usize);
         for z in min_z..=max_z {
             for x in min_x..=max_x {
-                chunks.push(
-                    world
-                        .level
-                        .read_chunk_sync(&Vector2::new(x, z), std::clone::Clone::clone),
-                );
+                let entry = world
+                    .level
+                    .read_chunk_sync(&Vector2::new(x, z), std::clone::Clone::clone)
+                    .map(|chunk| {
+                        let non_air_mask = chunk.section.non_air_section_mask();
+                        CachedExplosionChunk {
+                            chunk,
+                            non_air_mask,
+                        }
+                    });
+                chunks.push(entry);
             }
         }
         Self {
@@ -103,7 +145,7 @@ impl<'w> ExplosionChunks<'w> {
             width,
             depth,
             chunks,
-            cache: BlockCache::new(center, radius),
+            cache: BlockCache::take_or_new(center, radius),
         }
     }
 
@@ -113,6 +155,71 @@ impl<'w> ExplosionChunks<'w> {
         if let Some(cache) = &self.cache {
             cache.next_pass();
         }
+    }
+
+    /// Returns `true` if every 16×16×16 section overlapping `[min_x..=max_x, min_y..=max_y, min_z..=max_z]`
+    /// is known to contain only air (no solid blocks, no fluids, no moving pistons).
+    /// Returns `false` conservatively if any part of the box extends outside the cached chunks
+    /// or has a non-air section.
+    #[must_use]
+    pub(super) fn is_box_all_air(
+        &self,
+        min_x: i32,
+        min_y: i32,
+        min_z: i32,
+        max_x: i32,
+        max_y: i32,
+        max_z: i32,
+    ) -> bool {
+        if min_x > max_x || min_y > max_y || min_z > max_z {
+            return true;
+        }
+        let world_min_y = self.world.get_bottom_y();
+        let world_max_y = self.world.get_top_y();
+        if max_y < world_min_y || min_y > world_max_y {
+            return true;
+        }
+        let clamped_min_y = min_y.max(world_min_y);
+        let clamped_max_y = max_y.min(world_max_y);
+
+        let c_min_x = (min_x >> 4) - self.min_x;
+        let c_max_x = (max_x >> 4) - self.min_x;
+        let c_min_z = (min_z >> 4) - self.min_z;
+        let c_max_z = (max_z >> 4) - self.min_z;
+        if c_min_x < 0 || c_max_x >= self.width || c_min_z < 0 || c_max_z >= self.depth {
+            return false;
+        }
+
+        for dz in c_min_z..=c_max_z {
+            let row = (dz * self.width) as usize;
+            for dx in c_min_x..=c_max_x {
+                let Some(entry) = &self.chunks[row + dx as usize] else {
+                    continue;
+                };
+                let Some((sec_min_y, sec_count, non_air_mask)) = entry.non_air_mask else {
+                    return false;
+                };
+                if non_air_mask == 0 || sec_count == 0 {
+                    continue;
+                }
+                let sec_top_y = sec_min_y + (sec_count as i32) * 16 - 1;
+                if clamped_max_y < sec_min_y || clamped_min_y > sec_top_y {
+                    continue;
+                }
+                let s_min = ((clamped_min_y.max(sec_min_y) - sec_min_y) >> 4) as u32;
+                let s_max = ((clamped_max_y.min(sec_top_y) - sec_min_y) >> 4) as u32;
+                let width_bits = s_max - s_min + 1;
+                let range_mask = if width_bits >= 64 {
+                    u64::MAX
+                } else {
+                    ((1u64 << width_bits) - 1) << s_min
+                };
+                if (non_air_mask & range_mask) != 0 {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// The block state at `position`, air outside the build limit and in unloaded chunks,
@@ -144,15 +251,23 @@ impl<'w> ExplosionChunks<'w> {
         if !(0..self.width).contains(&dx) || !(0..self.depth).contains(&dz) {
             return self.world.get_block_state_id(position);
         }
-        self.chunks[(dz * self.width + dx) as usize]
-            .as_ref()
-            .and_then(|chunk| {
-                chunk.section.get_block_absolute_y(
-                    relative.x as usize,
-                    position.0.y,
-                    relative.z as usize,
-                )
-            })
+        let Some(entry) = &self.chunks[(dz * self.width + dx) as usize] else {
+            return Block::AIR.default_state.id;
+        };
+        if let Some((sec_min_y, sec_count, non_air_mask)) = entry.non_air_mask {
+            let rel_y = position.0.y - sec_min_y;
+            if rel_y < 0 {
+                return Block::AIR.default_state.id;
+            }
+            let sec_idx = (rel_y >> 4) as usize;
+            if sec_idx >= sec_count || (non_air_mask & (1u64 << sec_idx)) == 0 {
+                return Block::AIR.default_state.id;
+            }
+        }
+        entry
+            .chunk
+            .section
+            .get_block_absolute_y(relative.x as usize, position.0.y, relative.z as usize)
             .unwrap_or(Block::AIR.default_state.id)
     }
 }

@@ -1,6 +1,6 @@
 //! Item drops and inventory scattering on `World`.
 
-use crate::entity::Entity;
+use crate::entity::{Entity, EntityBase};
 use crate::entity::item::ItemEntity;
 use crate::world::World;
 use pumpkin_data::BlockDirection;
@@ -22,6 +22,32 @@ impl World {
             item_event = server.plugin_manager.fire_blocking(&server, item_event);
         }
         !item_event.cancelled
+    }
+
+    /// Builds an [`ItemEntity`] for `stack` at a random offset around `pos`, firing
+    /// `ItemSpawnEvent`, without yet inserting it into `world.entities` (for batched spawns).
+    pub(crate) fn build_drop_stack_entity(
+        self: &Arc<Self>,
+        pos: &BlockPos,
+        stack: ItemStack,
+    ) -> Option<Arc<dyn EntityBase>> {
+        if stack.is_empty() {
+            return None;
+        }
+        let half_height = f64::from(EntityType::ITEM.dimension[1]) / 2.0;
+        let spawn_pos = {
+            let mut r = rand::rng();
+            Vector3::new(
+                f64::from(pos.0.x) + 0.5 + r.random_range(-0.25..0.25),
+                f64::from(pos.0.y) + 0.5 + r.random_range(-0.25..0.25) - half_height,
+                f64::from(pos.0.z) + 0.5 + r.random_range(-0.25..0.25),
+            )
+        };
+        let entity = Entity::new(self.clone(), spawn_pos, &EntityType::ITEM);
+        if !self.fire_item_spawn_event(&entity, &stack) {
+            return None;
+        }
+        Some(Arc::new(ItemEntity::new(entity, stack)))
     }
 
     pub fn drop_stack(self: &Arc<Self>, pos: &BlockPos, stack: ItemStack) {

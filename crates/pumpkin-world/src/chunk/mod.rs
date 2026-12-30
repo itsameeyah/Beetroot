@@ -695,6 +695,45 @@ impl ChunkSections {
         f(&sections)
     }
 
+    /// Returns `(min_y, section_count, non_air_mask)` where bit `i` of `non_air_mask` is `1`
+    /// if section `i` may contain non-air blocks (`!BlockPalette::has_only_air()`).
+    /// Returns `None` if the chunk has more than 64 sections.
+    #[must_use]
+    pub fn non_air_section_mask(&self) -> Option<(i32, usize, u64)> {
+        if self.count > 64 {
+            return None;
+        }
+        self.with_blocks(|sections| {
+            let mut mask = 0u64;
+            for (i, section) in sections.iter().enumerate() {
+                if !section.has_only_air() {
+                    mask |= 1u64 << i;
+                }
+            }
+            Some((self.min_y, sections.len(), mask))
+        })
+    }
+
+    /// Returns `true` if every section overlapping `[min_y..=max_y]` contains only air
+    /// (blocks outside the chunk's vertical range are treated as air).
+    #[must_use]
+    pub fn is_y_range_only_air(&self, min_y: i32, max_y: i32) -> bool {
+        if self.count == 0 || min_y > max_y {
+            return true;
+        }
+        let top_y = self.min_y + (self.count as i32) * 16 - 1;
+        if max_y < self.min_y || min_y > top_y {
+            return true;
+        }
+        let s_min = ((min_y.max(self.min_y) - self.min_y) >> 4) as usize;
+        let s_max = ((max_y.min(top_y) - self.min_y) >> 4) as usize;
+        self.with_blocks(|sections| {
+            sections
+                .get(s_min..=s_max)
+                .is_some_and(|slice| slice.iter().all(BlockPalette::has_only_air))
+        })
+    }
+
     /// Gets the given block in the chunk
     fn get_relative_block(
         &self,

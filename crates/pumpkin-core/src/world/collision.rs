@@ -209,6 +209,9 @@ impl World {
 
         let min = BlockPos::floored_v(bounding_box.min.add_raw(0.0, -0.50001, 0.0));
         let max = bounding_box.max_block_pos();
+        if self.moving_blocks.is_empty() && self.is_block_box_all_air(min, max) {
+            return (collisions, positions);
+        }
         let pos_iter = BlockPos::iterate(min, max);
         let ignored = entity.ignored_block_collisions();
 

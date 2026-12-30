@@ -21,9 +21,19 @@ impl CommandExecutor for TargetsExecutor {
         let targets = EntityArgumentType::get_entities(context, ARG_TARGETS)?;
 
         let target_count = targets.len();
+        let worlds = context.server().worlds.load();
+        let batch_guards: Vec<_> = if target_count > 1 {
+            worlds
+                .iter()
+                .map(|world| world.batch_entity_removals())
+                .collect()
+        } else {
+            Vec::new()
+        };
         for target in &targets {
             target.kill(target.as_ref());
         }
+        drop(batch_guards);
 
         let msg = if target_count == 1 {
             TextComponent::translate_cross(
