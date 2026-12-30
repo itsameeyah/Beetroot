@@ -16,6 +16,7 @@ use pumpkin_util::math::vector2::Vector2;
 use pumpkin_util::version::JavaMinecraftVersion;
 use pumpkin_world::biome::cached_chunk_resolver::CachedChunkBiomeResolver;
 use pumpkin_world::chunk::ChunkData;
+use pumpkin_world::chunk::palette::SectionBiomePalette;
 use pumpkin_world::cylindrical_chunk_iterator::Cylindrical;
 use pumpkin_world::level::{Level, SyncChunk};
 
@@ -135,6 +136,38 @@ pub struct PreFramedChunk {
     pub frame: Bytes,
 }
 
+/// Shared pre-framed chunk cache slot with double-checked locking so concurrent
+/// writer tasks compress each freshly-encoded chunk at most once off the tick thread.
+pub struct PreFramedChunkSlot {
+    cached: ArcSwapOption<PreFramedChunk>,
+    compress_lock: std::sync::Mutex<()>,
+}
+
+impl PreFramedChunkSlot {
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            cached: ArcSwapOption::const_empty(),
+            compress_lock: std::sync::Mutex::new(()),
+        }
+    }
+
+    #[must_use]
+    pub fn load_full(&self) -> Option<Arc<PreFramedChunk>> {
+        self.cached.load_full()
+    }
+
+    pub fn store(&self, value: Arc<PreFramedChunk>) {
+        self.cached.store(Some(value));
+    }
+
+    pub fn lock_compress(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.compress_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 #[derive(Clone)]
 pub struct EncodedChunk {
     pub position: Vector2<i32>,
@@ -143,13 +176,27 @@ pub struct EncodedChunk {
     pub content_revision: u64,
     pub block_entity_revision: u64,
     pub light_populated: bool,
+    /// Cached Voronoi-resolved section biomes reused across block-only edits.
+    pub biomes: Arc<[SectionBiomePalette]>,
+    pub biome_revision: u64,
+    pub biome_neighbors_complete: bool,
+    /// Estimated compressed wire byte length used for chunk-send pacing before the first
+    /// writer task populates `pre_framed` asynchronously.
+    pub estimated_wire_len: usize,
     /// Cached wire-framed chunk packet shared across clients with matching compression settings.
-    pub pre_framed: Arc<ArcSwapOption<PreFramedChunk>>,
+    pub pre_framed: Arc<PreFramedChunkSlot>,
 }
 
 impl EncodedChunk {
     #[must_use]
-    pub fn new(position: Vector2<i32>, payload: Bytes, chunk: &Arc<ChunkData>) -> Self {
+    pub fn new(
+        position: Vector2<i32>,
+        payload: Bytes,
+        chunk: &Arc<ChunkData>,
+        biomes: Arc<[SectionBiomePalette]>,
+        biome_neighbors_complete: bool,
+        estimated_wire_len: usize,
+    ) -> Self {
         Self {
             position,
             payload,
@@ -159,8 +206,31 @@ impl EncodedChunk {
                 .block_entity_snapshot_revision
                 .load(Ordering::Acquire),
             light_populated: chunk.light_populated.load(Ordering::Acquire),
-            pre_framed: Arc::new(ArcSwapOption::empty()),
+            biomes,
+            biome_revision: chunk.section.biome_revision.load(Ordering::Acquire),
+            biome_neighbors_complete,
+            estimated_wire_len,
+            pre_framed: Arc::new(PreFramedChunkSlot::empty()),
         }
+    }
+
+    #[must_use]
+    fn current_wire_len_estimate(&self) -> usize {
+        self.pre_framed
+            .load_full()
+            .map_or(self.estimated_wire_len, |p| p.frame.len())
+    }
+
+    #[must_use]
+    fn reusable_biomes(&self, candidate: &PreparedChunk) -> Option<Arc<[SectionBiomePalette]>> {
+        if !self.biome_neighbors_complete {
+            return None;
+        }
+        let held = self.chunk_ref.upgrade()?;
+        (self.position == candidate.position
+            && Arc::ptr_eq(&held, &candidate.chunk)
+            && held.section.biome_revision.load(Ordering::Acquire) == self.biome_revision)
+            .then(|| Arc::clone(&self.biomes))
     }
 
     #[must_use]
@@ -663,16 +733,35 @@ impl ChunkSender {
 
                 let chunk = &candidate.chunk;
                 let mut chunk_buf = Vec::with_capacity(32 * 1024);
-                let biomes = CachedChunkBiomeResolver::new(
-                    chunk,
-                    &batch.loaded_chunks,
-                    batch.biome_zoom_seed,
-                )
-                .fill_sections();
+                let (biomes, neighbors_complete) = cached_map
+                    .get(&pos)
+                    .and_then(|cached| cached.reusable_biomes(candidate))
+                    .map_or_else(
+                        || {
+                            Self::resolve_chunk_biomes(
+                                chunk,
+                                &batch.loaded_chunks,
+                                batch.biome_zoom_seed,
+                            )
+                        },
+                        |biomes| (biomes, true),
+                    );
                 let packet = CChunkData::new(chunk, &biomes, batch.has_skylight);
                 JavaClient::write_packet(&packet, &mut chunk_buf).ok()?;
+                let payload = Bytes::from(chunk_buf);
+                let estimated_wire_len = cached_map.get(&pos).map_or_else(
+                    || (payload.len() / 5).max(512),
+                    EncodedChunk::current_wire_len_estimate,
+                );
 
-                Some(EncodedChunk::new(pos, Bytes::from(chunk_buf), chunk))
+                Some(EncodedChunk::new(
+                    pos,
+                    payload,
+                    chunk,
+                    biomes,
+                    neighbors_complete,
+                    estimated_wire_len,
+                ))
             })
             .collect();
 
@@ -685,29 +774,73 @@ impl ChunkSender {
         output
     }
 
+    fn resolve_chunk_biomes(
+        chunk: &ChunkData,
+        loaded_chunks: &DashMap<Vector2<i32>, SyncChunk, FxBuildHasher>,
+        biome_zoom_seed: i64,
+    ) -> (Arc<[SectionBiomePalette]>, bool) {
+        let mut complete = true;
+        'outer: for dx in -1..=1 {
+            for dz in -1..=1 {
+                if (dx != 0 || dz != 0)
+                    && !loaded_chunks.contains_key(&Vector2::new(chunk.x + dx, chunk.z + dz))
+                {
+                    complete = false;
+                    break 'outer;
+                }
+            }
+        }
+        let biomes: Arc<[SectionBiomePalette]> =
+            CachedChunkBiomeResolver::new(chunk, loaded_chunks, biome_zoom_seed)
+                .fill_sections()
+                .into();
+        (biomes, complete)
+    }
+
     fn encode_chunk_data(
         candidate: &PreparedChunk,
         loaded_chunks: &Arc<DashMap<Vector2<i32>, SyncChunk, FxBuildHasher>>,
         biome_zoom_seed: i64,
         has_skylight: bool,
+        cached_biomes: Option<Arc<[SectionBiomePalette]>>,
+        prev_wire_len: Option<usize>,
+        compression_enabled: bool,
     ) -> Option<EncodedChunk> {
         let pos = candidate.position;
         let chunk = &candidate.chunk;
         let mut chunk_buf = Vec::with_capacity(32 * 1024);
-        let biomes = CachedChunkBiomeResolver::new(chunk, loaded_chunks, biome_zoom_seed)
-            .fill_sections();
+        let (biomes, neighbors_complete) = cached_biomes.map_or_else(
+            || Self::resolve_chunk_biomes(chunk, loaded_chunks, biome_zoom_seed),
+            |biomes| (biomes, true),
+        );
         let packet = CChunkData::new(chunk, &biomes, has_skylight);
         JavaClient::write_packet(&packet, &mut chunk_buf).ok()?;
         if chunk_buf.capacity() > chunk_buf.len() + 4096 {
             chunk_buf.shrink_to_fit();
         }
-        Some(EncodedChunk::new(pos, Bytes::from(chunk_buf), chunk))
+        let payload = Bytes::from(chunk_buf);
+        let estimated_wire_len = prev_wire_len.unwrap_or_else(|| {
+            if compression_enabled {
+                (payload.len() / 5).max(512)
+            } else {
+                payload.len()
+            }
+        });
+        Some(EncodedChunk::new(
+            pos,
+            payload,
+            chunk,
+            biomes,
+            neighbors_complete,
+            estimated_wire_len,
+        ))
     }
 
     pub fn encode_unique_batch_misses(
         batches: &[Option<PreparedBatch>],
         world: &crate::world::World,
         max_unique_chunks: usize,
+        compression_enabled: bool,
     ) {
         if max_unique_chunks == 0 || batches.is_empty() {
             return;
@@ -724,13 +857,19 @@ impl ChunkSender {
                 if !seen.insert(candidate.position) {
                     continue;
                 }
-                if cache
-                    .get(&candidate.position)
-                    .is_some_and(|cached| cached.is_fresh_for(candidate))
-                {
-                    continue;
-                }
-                to_encode.push((candidate, batch));
+                let (cached_biomes, prev_wire_len) =
+                    if let Some(cached) = cache.get(&candidate.position) {
+                        if cached.is_fresh_for(candidate) {
+                            continue;
+                        }
+                        (
+                            cached.reusable_biomes(candidate),
+                            Some(cached.current_wire_len_estimate()),
+                        )
+                    } else {
+                        (None, None)
+                    };
+                to_encode.push((candidate, batch, cached_biomes, prev_wire_len));
             }
         }
 
@@ -742,25 +881,30 @@ impl ChunkSender {
         let replay_server = recording.then(|| world.server.upgrade()).flatten();
         let dim_name = world.dimension.minecraft_name;
 
-        to_encode.par_iter().for_each(|(candidate, batch)| {
-            if let Some(encoded) = Self::encode_chunk_data(
-                candidate,
-                &batch.loaded_chunks,
-                batch.biome_zoom_seed,
-                batch.has_skylight,
-            ) {
-                if let Some(ref server) = replay_server {
-                    let lit = candidate.chunk.light_populated.load(Ordering::Acquire);
-                    server.replay_manager.record_encoded_chunk(
-                        dim_name,
-                        encoded.position,
-                        lit,
-                        encoded.payload.clone(),
-                    );
+        to_encode
+            .par_iter()
+            .for_each(|(candidate, batch, cached_biomes, prev_wire_len)| {
+                if let Some(encoded) = Self::encode_chunk_data(
+                    candidate,
+                    &batch.loaded_chunks,
+                    batch.biome_zoom_seed,
+                    batch.has_skylight,
+                    cached_biomes.clone(),
+                    *prev_wire_len,
+                    compression_enabled,
+                ) {
+                    if let Some(ref server) = replay_server {
+                        let lit = candidate.chunk.light_populated.load(Ordering::Acquire);
+                        server.replay_manager.record_encoded_chunk(
+                            dim_name,
+                            encoded.position,
+                            lit,
+                            encoded.payload.clone(),
+                        );
+                    }
+                    cache.insert(encoded.position, encoded);
                 }
-                cache.insert(encoded.position, encoded);
-            }
-        });
+            });
     }
 
     #[must_use]
@@ -772,12 +916,18 @@ impl ChunkSender {
         let mut misses = Vec::new();
 
         for (idx, candidate) in batch.chunks.iter().enumerate() {
-            if let Some(cached) = cache.get(&candidate.position)
-                && cached.is_fresh_for(candidate)
-            {
-                output.push(cached.value().clone());
+            if let Some(cached) = cache.get(&candidate.position) {
+                if cached.is_fresh_for(candidate) {
+                    output.push(cached.value().clone());
+                } else {
+                    misses.push((
+                        idx,
+                        cached.reusable_biomes(candidate),
+                        Some(cached.current_wire_len_estimate()),
+                    ));
+                }
             } else {
-                misses.push(idx);
+                misses.push((idx, None, None));
             }
         }
 
@@ -787,12 +937,15 @@ impl ChunkSender {
 
         let encoded_misses: Vec<(usize, Option<EncodedChunk>)> = misses
             .into_iter()
-            .map(|idx| {
+            .map(|(idx, cached_biomes, prev_wire_len)| {
                 let encoded = Self::encode_chunk_data(
                     &batch.chunks[idx],
                     &batch.loaded_chunks,
                     batch.biome_zoom_seed,
                     batch.has_skylight,
+                    cached_biomes,
+                    prev_wire_len,
+                    true,
                 );
                 if let Some(ref entry) = encoded {
                     cache.insert(entry.position, entry.clone());
@@ -887,11 +1040,7 @@ impl ChunkSender {
             if !self.pending_chunks.remove(&chunk.position) {
                 continue;
             }
-            let cost = chunk
-                .pre_framed
-                .load()
-                .as_ref()
-                .map_or(chunk.payload.len(), |p| p.frame.len()) as i64;
+            let cost = chunk.current_wire_len_estimate() as i64;
 
             let enqueued = match client {
                 ClientPlatform::Java(java_client) => java_client.try_enqueue_chunk_packet_tracked(

@@ -523,8 +523,59 @@ impl MobEntity {
         world: Uuid,
         sequence: u64,
     ) {
+        if let Ok(mut navigator) = self.navigator.try_lock() {
+            if !self.pending_navigation_updates.is_empty() {
+                self.apply_navigation_updates(&mut navigator);
+            }
+            if self.living_entity.entity.world.load().uuid == world
+                && navigator.get_path().is_some_and(|path| {
+                    !path.is_done()
+                        && path
+                            .world_change
+                            .is_none_or(|(path_world, seen)| path_world == world && seen < sequence)
+                })
+                && navigator.should_recompute_path(&self.living_entity, position)
+            {
+                navigator.recompute_path(&self.living_entity);
+            }
+            return;
+        }
         self.pending_navigation_updates
             .push((position, world, sequence));
+        self.process_navigation_updates();
+    }
+
+    pub(crate) fn on_navigation_blocks_changed_batch(
+        &self,
+        changes: &[(BlockPos, u64)],
+        world: Uuid,
+    ) {
+        if changes.is_empty() || self.living_entity.entity.world.load().uuid != world {
+            return;
+        }
+        if let Ok(mut navigator) = self.navigator.try_lock() {
+            if !self.pending_navigation_updates.is_empty() {
+                self.apply_navigation_updates(&mut navigator);
+            }
+            let has_path = navigator.get_path().is_some_and(|path| !path.is_done());
+            if !has_path {
+                return;
+            }
+            for &(position, sequence) in changes {
+                if navigator.get_path().is_some_and(|path| {
+                    path.world_change
+                        .is_none_or(|(path_world, seen)| path_world == world && seen < sequence)
+                }) && navigator.should_recompute_path(&self.living_entity, position)
+                {
+                    navigator.recompute_path(&self.living_entity);
+                }
+            }
+            return;
+        }
+        for &(position, sequence) in changes {
+            self.pending_navigation_updates
+                .push((position, world, sequence));
+        }
         self.process_navigation_updates();
     }
 

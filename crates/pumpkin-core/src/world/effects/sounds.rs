@@ -136,6 +136,9 @@ impl World {
         extra_data: i32,
         actor_identifier: &str,
     ) {
+        if !self.has_bedrock_players() {
+            return;
+        }
         let packet = CLevelSoundEvent {
             sound_event: sound_id.to_string(),
             position: Vector3::new(position.x as f32, position.y as f32, position.z as f32),

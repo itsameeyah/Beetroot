@@ -419,12 +419,17 @@ pub struct World {
     handling_tick: std::sync::atomic::AtomicBool,
     in_world_tick: std::sync::atomic::AtomicBool,
     pending_entity_removals: std::sync::atomic::AtomicBool,
+    bedrock_player_count: std::sync::atomic::AtomicUsize,
     chunk_send_cursor: std::sync::atomic::AtomicUsize,
     pending_async_spawns: crossbeam::queue::SegQueue<PendingAsyncSpawn>,
     /// Block ticks of the running tick, for `will_block_tick_this_tick`.
     block_ticks_this_tick: std::sync::Mutex<BlockTicksThisTick>,
-    /// A map of unsent block changes, keyed by block position.
-    unsent_block_changes: std::sync::Mutex<FxHashMap<BlockPos, BlockStateId>>,
+    /// Lock-free queue of unsent block changes (deduplicated on flush).
+    unsent_block_changes: crossbeam::queue::SegQueue<(BlockPos, BlockStateId)>,
+    /// Reusable deduplication map drained by `flush_block_updates`.
+    block_change_dedup: std::sync::Mutex<FxHashMap<BlockPos, BlockStateId>>,
+    /// Lock-free queue of collision-changing block updates deferred until before entity ticks.
+    pending_nav_block_changes: crossbeam::queue::SegQueue<(BlockPos, u64)>,
     spawning_chunks: std::sync::Mutex<Vec<Vector2<i32>>>,
     block_change_buffer: std::sync::Mutex<Vec<(BlockPos, BlockStateId)>>,
     /// Persisted vanilla POI storage for portals, test controllers, and other block POIs.
@@ -659,10 +664,13 @@ impl World {
             handling_tick: std::sync::atomic::AtomicBool::new(false),
             in_world_tick: std::sync::atomic::AtomicBool::new(false),
             pending_entity_removals: std::sync::atomic::AtomicBool::new(false),
+            bedrock_player_count: std::sync::atomic::AtomicUsize::new(0),
             chunk_send_cursor: std::sync::atomic::AtomicUsize::new(0),
             pending_async_spawns: crossbeam::queue::SegQueue::new(),
             block_ticks_this_tick: std::sync::Mutex::default(),
-            unsent_block_changes: std::sync::Mutex::new(FxHashMap::default()),
+            unsent_block_changes: crossbeam::queue::SegQueue::new(),
+            block_change_dedup: std::sync::Mutex::new(FxHashMap::default()),
+            pending_nav_block_changes: crossbeam::queue::SegQueue::new(),
             block_change_buffer: std::sync::Mutex::new(Vec::new()),
             spawning_chunks: std::sync::Mutex::new(Vec::new()),
             portal_poi: std::sync::Mutex::new(portal_poi),
@@ -1765,9 +1773,19 @@ impl World {
         self.in_world_tick.store(true, Ordering::Release);
         let _in_world_tick_guard = WorldTickGuard(self);
 
+        let t_blkf1 = std::time::Instant::now();
         self.flush_block_updates();
+        let blkf1_elapsed = t_blkf1.elapsed();
         // Scan newly loaded chunks for POIs before the packets, so `/locate poi` finds them.
         self.process_poi_chunks();
+        // Warm the entity spatial index before parallel inbound packet processing so
+        // block-placement obstruction checks do not contend on a write rebuild across Rayon workers.
+        let entities_pre_pkt = self.entities.load();
+        let players_pre_pkt = self.players.load();
+        self.entity_index
+            .ensure_fresh(&entities_pre_pkt, &players_pre_pkt);
+        drop(entities_pre_pkt);
+        drop(players_pre_pkt);
         // Vanilla `processPacketsAndTick` handles every player's queued packets before the level
         // tick advances time and runs scheduled ticks, and so before any player ticks.
         let t_packets = std::time::Instant::now();
@@ -1829,16 +1847,19 @@ impl World {
         }
 
         // Vanilla `ThreadedLevelLightEngine` drains on the light thread between ticks, so
-        // random ticks and precipitation read light from the last tick's changes. One
-        // tick-thread slice here; leftover lighting can lag a few ticks behind the blocks.
-        self.level.light_engine.drain_queued(&self.level);
+        // random ticks and precipitation read light from the last tick's changes.
+        let t_light = std::time::Instant::now();
+        self.level.light_engine.drain_queued_tick(&self.level);
+        let light_elapsed = t_light.elapsed();
         let t_chunks = std::time::Instant::now();
         let chunk_sub_timings =
             self.tick_chunks_with_active(&active_chunks, &active_list, prof_enabled);
         let chunk_elapsed = t_chunks.elapsed();
         // After player packets and scheduled ticks, before entities, like vanilla: a block
         // placed by a packet is already there when an event queued last tick runs.
+        let t_blkf2 = std::time::Instant::now();
         self.flush_block_updates();
+        let blkf_elapsed = blkf1_elapsed + t_blkf2.elapsed();
         self.flush_synced_block_events();
         self.handling_tick.store(false, Ordering::Relaxed);
 
@@ -1940,6 +1961,8 @@ impl World {
                     .map(|player| player.prepare_chunk_batch_for_tick(self, server))
                     .collect()
             };
+        let prep_elapsed = t_players.elapsed();
+        let t_enc = std::time::Instant::now();
         let pressure = self.level.tick_pressure_ms.load(Ordering::Relaxed);
         let max_unique_encode = if pressure >= 42 {
             64
@@ -1950,18 +1973,22 @@ impl World {
         } else {
             512
         };
+        let compression_enabled = server.advanced_config.networking.java.compression.enabled;
         crate::net::chunk_sender::ChunkSender::encode_unique_batch_misses(
             &prepared_batches,
             self,
             max_unique_encode,
+            compression_enabled,
         );
+        let enc_elapsed = t_enc.elapsed();
+        let t_ptick_only = std::time::Instant::now();
         players
             .par_iter()
             .zip(prepared_batches)
             .for_each(|(player, batch)| {
                 player.tick_with_prepared_batch(player, server, batch);
             });
-        let player_tick_elapsed = t_players.elapsed();
+        let player_tick_elapsed = t_ptick_only.elapsed();
         self.refresh_spatial_players();
         let t_push = std::time::Instant::now();
         // Vanilla `ServerPlayer.pushEntities`: one player after another, not while frozen
@@ -2012,6 +2039,7 @@ impl World {
         let player_elapsed = t_players.elapsed();
 
         self.drain_pending_portal_teleports();
+        self.flush_pending_navigation_block_changes();
 
         let entities_to_tick = self.entities.load();
         let entity_count = entities_to_tick.len();
@@ -2316,16 +2344,20 @@ impl World {
                 let chk_ms = chunk_elapsed.as_secs_f64() * 1000.0;
                 if let Some([td, bf, rt, sp]) = chunk_sub_timings {
                     info!(
-                        "[PROF] tick={:.1}ms p={} e={} | pkt={:.1}ms chk={:.1}ms(td={:.1},bf={:.1},rt={:.1},sp={:.1}) ptick={:.1}ms push={:.1}ms touch={:.1}ms ent={:.1}ms vel={:.1}ms trk={:.1}ms be={:.1}ms",
+                        "[PROF] tick={:.1}ms p={} e={} | pkt={:.1}ms light={:.1}ms chk={:.1}ms(td={:.1},bf={:.1},rt={:.1},sp={:.1}) blkf={:.1}ms prep={:.1}ms enc={:.1}ms ptick={:.1}ms push={:.1}ms touch={:.1}ms ent={:.1}ms vel={:.1}ms trk={:.1}ms be={:.1}ms",
                         total_elapsed.as_secs_f64() * 1000.0,
                         player_count,
                         entity_count,
                         packet_elapsed.as_secs_f64() * 1000.0,
+                        light_elapsed.as_secs_f64() * 1000.0,
                         chk_ms,
                         td.as_secs_f64() * 1000.0,
                         bf.as_secs_f64() * 1000.0,
                         rt.as_secs_f64() * 1000.0,
                         sp.as_secs_f64() * 1000.0,
+                        blkf_elapsed.as_secs_f64() * 1000.0,
+                        prep_elapsed.as_secs_f64() * 1000.0,
+                        enc_elapsed.as_secs_f64() * 1000.0,
                         player_tick_elapsed.as_secs_f64() * 1000.0,
                         push_elapsed.as_secs_f64() * 1000.0,
                         touch_elapsed.as_secs_f64() * 1000.0,
@@ -2336,12 +2368,16 @@ impl World {
                     );
                 } else {
                     info!(
-                        "[PROF] tick={:.1}ms p={} e={} | pkt={:.1}ms chk={:.1}ms ptick={:.1}ms push={:.1}ms touch={:.1}ms ent={:.1}ms vel={:.1}ms trk={:.1}ms be={:.1}ms",
+                        "[PROF] tick={:.1}ms p={} e={} | pkt={:.1}ms light={:.1}ms chk={:.1}ms blkf={:.1}ms prep={:.1}ms enc={:.1}ms ptick={:.1}ms push={:.1}ms touch={:.1}ms ent={:.1}ms vel={:.1}ms trk={:.1}ms be={:.1}ms",
                         total_elapsed.as_secs_f64() * 1000.0,
                         player_count,
                         entity_count,
                         packet_elapsed.as_secs_f64() * 1000.0,
+                        light_elapsed.as_secs_f64() * 1000.0,
                         chk_ms,
+                        blkf_elapsed.as_secs_f64() * 1000.0,
+                        prep_elapsed.as_secs_f64() * 1000.0,
+                        enc_elapsed.as_secs_f64() * 1000.0,
                         player_tick_elapsed.as_secs_f64() * 1000.0,
                         push_elapsed.as_secs_f64() * 1000.0,
                         touch_elapsed.as_secs_f64() * 1000.0,
@@ -2467,6 +2503,31 @@ impl World {
         }
     }
 
+    #[inline]
+    pub(crate) fn has_bedrock_players(&self) -> bool {
+        self.bedrock_player_count.load(Ordering::Relaxed) > 0
+    }
+
+    fn flush_pending_navigation_block_changes(&self) {
+        if self.pending_nav_block_changes.is_empty() {
+            return;
+        }
+        let mut changes = Vec::new();
+        while let Some(entry) = self.pending_nav_block_changes.pop() {
+            changes.push(entry);
+        }
+        if changes.is_empty() {
+            return;
+        }
+        let entities = self.entities.load();
+        for entity in entities.iter() {
+            if let Some(mob) = entity.get_mob() {
+                mob.get_mob_entity()
+                    .on_navigation_blocks_changed_batch(&changes, self.uuid);
+            }
+        }
+    }
+
     fn send_block_updated(
         &self,
         position: &BlockPos,
@@ -2492,6 +2553,10 @@ impl World {
             .navigation_change_sequence
             .fetch_add(1, Ordering::AcqRel)
             + 1;
+        if self.in_world_tick.load(Ordering::Acquire) {
+            self.pending_nav_block_changes.push((*position, sequence));
+            return;
+        }
         let entities = self.entities.load_full();
         for entity in entities.iter() {
             if let Some(mob) = entity.get_mob() {
@@ -2502,39 +2567,50 @@ impl World {
     }
 
     pub fn register_block_change(&self, position: BlockPos, block_state_id: BlockStateId) {
-        self.unsent_block_changes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(position, block_state_id);
+        self.unsent_block_changes.push((position, block_state_id));
     }
 
     /// Queues block state changes for broadcast to nearby players.
     ///
     /// Call [`flush_block_updates`](Self::flush_block_updates) afterward to send the packets.
     pub fn queue_block_updates(&self, changes: &[(BlockPos, BlockStateId)]) {
-        let mut guard = self
-            .unsent_block_changes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for (pos, state_id) in changes {
-            guard.insert(*pos, *state_id);
+        for &(pos, state_id) in changes {
+            self.unsent_block_changes.push((pos, state_id));
         }
     }
 
     /// Sends the queued block changes, one packet per chunk section.
     pub fn flush_block_updates(&self) {
+        if self.unsent_block_changes.is_empty() {
+            return;
+        }
+        let mut dedup = std::mem::take(
+            &mut *self
+                .block_change_dedup
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        while let Some((pos, state_id)) = self.unsent_block_changes.pop() {
+            dedup.insert(pos, state_id);
+        }
+        if dedup.is_empty() {
+            *self
+                .block_change_dedup
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = dedup;
+            return;
+        }
         let mut changes = std::mem::take(
             &mut *self
                 .block_change_buffer
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
-        changes.extend(
-            self.unsent_block_changes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .drain(),
-        );
+        changes.extend(dedup.drain());
+        *self
+            .block_change_dedup
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = dedup;
         let players = self.players.load();
         if !changes.is_empty() && !players.is_empty() {
             self.send_block_changes(&players, &mut changes);
@@ -2546,93 +2622,167 @@ impl World {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = changes;
     }
 
+    #[expect(clippy::too_many_lines)]
     fn send_block_changes(
         &self,
         players: &[Arc<Player>],
         changes: &mut [(BlockPos, BlockStateId)],
     ) {
+        struct SectionJavaPacket {
+            chunk_pos: Vector2<i32>,
+            raw: bytes::Bytes,
+            framed_uncompressed: bytes::Bytes,
+            framed_compressed_zero: bytes::Bytes,
+        }
+
         let section_key = |(pos, _): &(BlockPos, BlockStateId)| {
             let section = chunk_section_from_pos(pos);
             (section.x, section.z, section.y)
         };
         changes.sort_unstable_by_key(section_key);
-        let has_bedrock = players
-            .iter()
-            .any(|player| matches!(player.client.as_ref(), ClientPlatform::Bedrock(_)));
+        let has_bedrock = self.has_bedrock_players();
 
-        // TODO: only send packet to players who have the chunks loaded
-        // TODO: Send light updates to update the wire directly next to a broken block
+        // Pre-encode and pre-frame each section's Java update packet once, then gather
+        // per-viewer into a single pre-framed batch so 50 section updates × 1,000 players
+        // become 1,000 parallel enqueues instead of 50,000 serial channel pushes.
+        let mut java_packets: Vec<SectionJavaPacket> = Vec::new();
+        let mut block_entity_updates: Vec<(Vector2<i32>, BlockPos, BlockStateId)> = Vec::new();
+
         for updates in changes.chunk_by(|a, b| section_key(a) == section_key(b)) {
             let section = chunk_section_from_pos(&updates[0].0);
             let chunk_pos = Vector2::new(section.x, section.z);
-            let in_range = |player: &&Arc<Player>| {
-                player
-                    .watched_section
-                    .load()
-                    .is_within_distance(chunk_pos.x, chunk_pos.y)
-            };
 
-            if let [(block_pos, block_state_id)] = updates {
-                self.broadcast_to_chunk_editioned(
-                    chunk_pos,
-                    &CBlockUpdate::new(*block_pos, i32::from(block_state_id.as_u16()).into()),
-                    &CUpdateBlock::new(*block_pos, BlockState::to_be_network_id(*block_state_id)),
-                );
+            let encoded_java = if let [(block_pos, block_state_id)] = updates {
+                let pkt = CBlockUpdate::new(*block_pos, i32::from(block_state_id.as_u16()).into());
+                crate::net::java::JavaClient::encode_packet(&pkt).ok()
             } else {
                 let multi_update = CMultiBlockUpdate::new(updates);
-                self.record_replay_packet(&multi_update);
-                Self::broadcast_java_players(&multi_update, players.iter().filter(in_range));
-                if has_bedrock {
-                    for player in players.iter().filter(in_range) {
-                        if let ClientPlatform::Bedrock(client) = player.client.as_ref() {
-                            for (block_pos, block_state_id) in updates {
-                                let packet = CUpdateBlock::new(
-                                    *block_pos,
-                                    BlockState::to_be_network_id(*block_state_id),
-                                );
-                                if let Ok(data) = client.serialize_packet(&packet) {
-                                    client.try_enqueue_packet(data);
-                                }
-                            }
-                        }
-                    }
-                }
+                crate::net::java::JavaClient::encode_packet(&multi_update).ok()
+            };
+
+            if let Some(raw) = encoded_java {
+                self.record_replay_packet_bytes(raw.clone());
+                let mut framed_uncompressed = Vec::with_capacity(raw.len() + 4);
+                let mut framed_compressed_zero = Vec::with_capacity(raw.len() + 5);
+                crate::net::java::JavaClient::append_uncompressed_wire_frame(
+                    &raw,
+                    false,
+                    &mut framed_uncompressed,
+                );
+                crate::net::java::JavaClient::append_uncompressed_wire_frame(
+                    &raw,
+                    true,
+                    &mut framed_compressed_zero,
+                );
+                java_packets.push(SectionJavaPacket {
+                    chunk_pos,
+                    raw,
+                    framed_uncompressed: bytes::Bytes::from(framed_uncompressed),
+                    framed_compressed_zero: bytes::Bytes::from(framed_compressed_zero),
+                });
             }
 
             // Vanilla `broadcastBlockEntityIfNeeded`: only states with a block entity.
-            for (block_pos, block_state_id) in updates {
-                if !block_state_id.to_block().has_block_entity() {
-                    continue;
-                }
-                let Some(block_entity) = self.get_block_entity(block_pos) else {
-                    continue;
-                };
-                self.broadcast_block_entity_update(chunk_pos, *block_pos, block_entity.as_ref());
-                if has_bedrock
-                    && let Some(data) = block_entity.bedrock_block_actor_data(*block_state_id)
-                {
-                    self.broadcast_to_chunk_bedrock(
-                        chunk_pos,
-                        &CBlockActorData::new(*block_pos, data),
-                    );
+            for &(block_pos, block_state_id) in updates {
+                if block_state_id.to_block().has_block_entity() {
+                    block_entity_updates.push((chunk_pos, block_pos, block_state_id));
                 }
             }
 
             if has_bedrock {
+                let in_range = |player: &&Arc<Player>| {
+                    player
+                        .watched_section
+                        .load()
+                        .is_within_distance(chunk_pos.x, chunk_pos.y)
+                };
                 for player in players.iter().filter(in_range) {
                     if let ClientPlatform::Bedrock(client) = player.client.as_ref() {
-                        for (block_pos, block_state_id) in updates {
-                            let packet = CUpdateBlock::with_layer(
-                                *block_pos,
-                                BlockState::to_be_network_id(bedrock_water_state(*block_state_id)),
-                                1,
+                        for &(block_pos, block_state_id) in updates {
+                            let packet = CUpdateBlock::new(
+                                block_pos,
+                                BlockState::to_be_network_id(block_state_id),
                             );
                             if let Ok(data) = client.serialize_packet(&packet) {
+                                client.try_enqueue_packet(data);
+                            }
+                            let water_packet = CUpdateBlock::with_layer(
+                                block_pos,
+                                BlockState::to_be_network_id(bedrock_water_state(block_state_id)),
+                                1,
+                            );
+                            if let Ok(data) = client.serialize_packet(&water_packet) {
                                 client.try_enqueue_packet(data);
                             }
                         }
                     }
                 }
+            }
+        }
+
+        if !java_packets.is_empty() {
+            let deliver_player = |player: &Arc<Player>| {
+                let ClientPlatform::Java(java) = player.client.as_ref() else {
+                    return;
+                };
+                let watched = player.watched_section.load();
+                let can_batch = !java.has_packet_sent_handlers();
+                let threshold = java.compression_threshold();
+                let mut buf: Vec<u8> = Vec::new();
+                for pkt in &java_packets {
+                    if !watched.is_within_distance(pkt.chunk_pos.x, pkt.chunk_pos.y) {
+                        continue;
+                    }
+                    if can_batch {
+                        match threshold {
+                            None => {
+                                if buf.is_empty() {
+                                    buf.reserve((java_packets.len() * 16).min(4096));
+                                }
+                                buf.extend_from_slice(&pkt.framed_uncompressed);
+                            }
+                            Some(t) if pkt.raw.len() < t => {
+                                if buf.is_empty() {
+                                    buf.reserve((java_packets.len() * 16).min(4096));
+                                }
+                                buf.extend_from_slice(&pkt.framed_compressed_zero);
+                            }
+                            Some(_) => {
+                                if !buf.is_empty() {
+                                    let _ = java.try_enqueue_pre_framed_batch_reliable(
+                                        bytes::Bytes::from(std::mem::take(&mut buf)),
+                                    );
+                                }
+                                java.try_enqueue_packet(pkt.raw.clone());
+                            }
+                        }
+                    } else {
+                        java.try_enqueue_packet(pkt.raw.clone());
+                    }
+                }
+                if !buf.is_empty() {
+                    let _ = java.try_enqueue_pre_framed_batch_reliable(bytes::Bytes::from(buf));
+                }
+            };
+
+            if players.len() >= 16 {
+                players.par_iter().for_each(deliver_player);
+            } else {
+                for player in players {
+                    deliver_player(player);
+                }
+            }
+        }
+
+        for (chunk_pos, block_pos, block_state_id) in block_entity_updates {
+            let Some(block_entity) = self.get_block_entity(&block_pos) else {
+                continue;
+            };
+            self.broadcast_block_entity_update(chunk_pos, block_pos, block_entity.as_ref());
+            if has_bedrock
+                && let Some(data) = block_entity.bedrock_block_actor_data(block_state_id)
+            {
+                self.broadcast_to_chunk_bedrock(chunk_pos, &CBlockActorData::new(block_pos, data));
             }
         }
     }
@@ -4946,6 +5096,9 @@ impl World {
     ///
     /// * `player`: An `Arc<Player>` reference to the player object.
     pub fn add_player(&self, player: &Arc<Player>) -> Result<(), String> {
+        if matches!(player.client.as_ref(), ClientPlatform::Bedrock(_)) {
+            self.bedrock_player_count.fetch_add(1, Ordering::Relaxed);
+        }
         self.players.rcu(|current_list| {
             let mut new_list = (**current_list).clone();
             new_list.push(player.clone());
@@ -5087,6 +5240,11 @@ impl World {
         fire_event: bool,
     ) -> Option<Arc<Player>> {
         let mut removed_player = Self::take_from_list(&self.players, player);
+        if let Some(ref removed) = removed_player
+            && matches!(removed.client.as_ref(), ClientPlatform::Bedrock(_))
+        {
+            self.bedrock_player_count.fetch_sub(1, Ordering::Relaxed);
+        }
         // Out of the level already, so only the tab list entry goes.
         let left_credits = removed_player.is_none() && self.leave_credits(player);
         if left_credits {
@@ -5303,6 +5461,9 @@ impl World {
         let Some(player) = Self::take_from_list(&self.players, player) else {
             return false;
         };
+        if matches!(player.client.as_ref(), ClientPlatform::Bedrock(_)) {
+            self.bedrock_player_count.fetch_sub(1, Ordering::Relaxed);
+        }
         self.entity_tracker
             .remove_entity(player.as_ref() as &dyn EntityBase, self);
         self.broadcast_editioned(
@@ -5322,6 +5483,9 @@ impl World {
     pub fn bring_back_from_credits(&self, player: &Arc<Player>) -> bool {
         if !self.leave_credits(player) {
             return false;
+        }
+        if matches!(player.client.as_ref(), ClientPlatform::Bedrock(_)) {
+            self.bedrock_player_count.fetch_add(1, Ordering::Relaxed);
         }
         self.players.rcu(|current_list| {
             let mut new_list = (**current_list).clone();

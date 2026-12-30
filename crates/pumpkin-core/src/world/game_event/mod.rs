@@ -152,16 +152,22 @@ impl World {
                 if !self.prepare_event_listeners(chunk) {
                     continue;
                 }
-                let listeners: Vec<_> =
-                    self.block_entities
-                        .get(&chunk)
-                        .map_or_else(Vec::new, |entities| {
-                            entities
-                                .values()
-                                .filter(|entity| entity.game_event_listener().is_some())
-                                .cloned()
-                                .collect()
-                        });
+                let listeners: Vec<_> = self
+                    .block_entities
+                    .get(&chunk)
+                    .map_or_else(Vec::new, |entities| {
+                        if !entities
+                            .values()
+                            .any(|entity| entity.game_event_listener().is_some())
+                        {
+                            return Vec::new();
+                        }
+                        entities
+                            .values()
+                            .filter(|entity| entity.game_event_listener().is_some())
+                            .cloned()
+                            .collect()
+                    });
                 for entity in listeners {
                     let Some(listener) = entity.game_event_listener() else {
                         continue;
@@ -177,7 +183,11 @@ impl World {
                 }
             }
         }
-        for entity in self.entity_index.listeners(self.entities.load_full(), area) {
+        let entities = self.entities.load_full();
+        if !self.entity_index.has_listeners(&entities) {
+            return;
+        }
+        for entity in self.entity_index.listeners(entities, area) {
             let Some(mob) = entity.get_mob() else {
                 continue;
             };

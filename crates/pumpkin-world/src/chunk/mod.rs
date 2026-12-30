@@ -231,6 +231,7 @@ pub struct ChunkSections {
     pub random_tick_sections: RwLock<Option<Box<[RandomTickSectionCache]>>>,
     pub randomly_ticking_mask: RandomTickMask,
     pub biome_sections: RwLock<Box<[BiomePalette]>>,
+    pub biome_revision: AtomicU64,
     pub min_y: i32,
 }
 
@@ -578,6 +579,7 @@ impl ChunkSections {
             random_tick_sections: RwLock::new(random_tick_sections),
             randomly_ticking_mask: RandomTickMask::from_bits(randomly_ticking_mask),
             biome_sections: RwLock::new(biome_sections),
+            biome_revision: AtomicU64::new(0),
             min_y,
         }
     }
@@ -603,6 +605,7 @@ impl ChunkSections {
             random_tick_sections: RwLock::new(random_tick_sections),
             randomly_ticking_mask: RandomTickMask::from_bits(randomly_ticking_mask),
             biome_sections: RwLock::new(biome_sections),
+            biome_revision: AtomicU64::new(0),
             min_y,
         }
     }
@@ -843,6 +846,7 @@ impl ChunkSections {
             .get_mut(section_index)
         {
             section.set(relative_x, relative_y, relative_z, biome_id);
+            self.biome_revision.fetch_add(1, Ordering::Release);
         }
     }
 

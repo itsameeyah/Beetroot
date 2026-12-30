@@ -11,7 +11,6 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use arc_swap::ArcSwapOption;
 use bytes::Bytes;
 use pumpkin_data::packet::CURRENT_MC_VERSION;
 use pumpkin_protocol::{
@@ -30,7 +29,11 @@ use tokio::time::{Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
-use crate::net::{MAX_PENDING_BYTES, chunk_sender::PreFramedChunk, decrement_pending_bytes};
+use crate::net::{
+    MAX_PENDING_BYTES,
+    chunk_sender::{PreFramedChunk, PreFramedChunkSlot},
+    decrement_pending_bytes,
+};
 
 /// Max wait for the disconnect flush (`kick_explicit`, writer drain on close).
 pub const DISCONNECT_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
@@ -163,7 +166,7 @@ pub(super) enum OutgoingPacket {
         transform: Option<Transform>,
         completion: Option<Completion>,
         chunk_batch: Option<ChunkBatchPacket>,
-        pre_framed: Option<Arc<ArcSwapOption<PreFramedChunk>>>,
+        pre_framed: Option<Arc<PreFramedChunkSlot>>,
     },
     /// Already wire-framed concatenated packets (bypassing framing, compression, and transforms).
     /// Still encrypted in place by `TCPNetworkEncoder::write_frame` if encryption is enabled.
@@ -182,7 +185,7 @@ struct FramePacket {
     transform: Option<Transform>,
     completion: Option<Completion>,
     chunk_batch: Option<ChunkBatchPacket>,
-    pre_framed: Option<Arc<ArcSwapOption<PreFramedChunk>>>,
+    pre_framed: Option<Arc<PreFramedChunkSlot>>,
     already_wire_framed: bool,
 }
 
@@ -254,7 +257,7 @@ impl OutgoingPacket {
 
     pub(super) fn with_pre_framed(
         mut self,
-        pre_framed: Option<Arc<ArcSwapOption<PreFramedChunk>>>,
+        pre_framed: Option<Arc<PreFramedChunkSlot>>,
     ) -> Self {
         if let Self::Data {
             pre_framed: slot, ..
@@ -505,16 +508,23 @@ fn frame_packet_batch<W: AsyncWrite + Unpin>(
                 frame.extend_from_slice(&cached.frame);
                 continue;
             }
+            let _guard = slot.lock_compress();
+            if let Some(cached) = slot.load_full()
+                && cached.compression == compression
+            {
+                frame.extend_from_slice(&cached.frame);
+                continue;
+            }
             let start = frame.len();
             if let Err(err) = writer.frame_packet(&packet.data, &mut frame) {
                 frame_err = Some(err);
                 break;
             }
             let framed = Bytes::copy_from_slice(&frame[start..]);
-            slot.store(Some(Arc::new(PreFramedChunk {
+            slot.store(Arc::new(PreFramedChunk {
                 compression,
                 frame: framed,
-            })));
+            }));
             continue;
         }
         if let Err(err) = writer.frame_packet(&packet.data, &mut frame) {

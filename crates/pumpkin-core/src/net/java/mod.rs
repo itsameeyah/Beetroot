@@ -85,11 +85,11 @@ pub enum Enqueued {
     Tracked(oneshot::Receiver<bool>),
 }
 
-use arc_swap::{ArcSwap, ArcSwapOption};
+use arc_swap::ArcSwap;
 use pending::PendingConnection;
 
 use crate::entity::player::Player;
-use crate::net::chunk_sender::{ChunkSendOutcome, DeliveryFailure, PreFramedChunk};
+use crate::net::chunk_sender::{ChunkSendOutcome, DeliveryFailure, PreFramedChunkSlot};
 use crate::net::{
     ClientPlatform, GameProfile, PacketRateLimiter, PlayerConfig, decrement_pending_bytes,
 };
@@ -419,10 +419,20 @@ impl JavaClient {
     /// and every constituent packet is strictly smaller than [`Self::compression_threshold`]
     /// when compression is enabled.
     pub fn try_enqueue_pre_framed_batch(&self, framed_batch: Bytes) -> bool {
-        if self.close_token.is_cancelled() || framed_batch.is_empty() {
+        if self.is_movement_queue_congested() {
             return false;
         }
-        if self.is_movement_queue_congested() {
+        self.try_enqueue_pre_framed_batch_reliable(framed_batch)
+    }
+
+    /// Reliable fast-path enqueue for already wire-framed concatenated gameplay-critical
+    /// packets (such as block updates) that must not be dropped under movement-queue pressure.
+    ///
+    /// Callers must only use this when [`Self::has_packet_sent_handlers`] is `false`
+    /// and every constituent packet is strictly smaller than [`Self::compression_threshold`]
+    /// when compression is enabled.
+    pub fn try_enqueue_pre_framed_batch_reliable(&self, framed_batch: Bytes) -> bool {
+        if self.close_token.is_cancelled() || framed_batch.is_empty() {
             return false;
         }
         let Some(byte_len) = self.reserve_bytes(framed_batch.len()) else {
@@ -1023,7 +1033,7 @@ impl JavaClient {
     pub(super) fn try_enqueue_chunk_packet_tracked(
         &self,
         packet_data: Bytes,
-        pre_framed: Arc<ArcSwapOption<PreFramedChunk>>,
+        pre_framed: Arc<PreFramedChunkSlot>,
         batch: Option<&Arc<ChunkBatch>>,
     ) -> Enqueued {
         self.try_enqueue_tracked(
@@ -1037,7 +1047,7 @@ impl JavaClient {
         &self,
         data: Bytes,
         batch: Option<ChunkBatchPacket>,
-        pre_framed: Option<Arc<ArcSwapOption<PreFramedChunk>>>,
+        pre_framed: Option<Arc<PreFramedChunkSlot>>,
     ) -> Enqueued {
         let Some((packet_data, packet_len, transform)) = self.reserve_pending_bytes(data, true)
         else {

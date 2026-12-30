@@ -441,6 +441,46 @@ impl Index {
         }
     }
 
+    fn any_intersecting(
+        &self,
+        registry: &Arc<Registry>,
+        area: &BoundingBox,
+        predicate: &impl Fn(&dyn EntityBase) -> bool,
+    ) -> bool {
+        let matches_slot = |slot: usize| {
+            self.intersects(slot, area)
+                && registry
+                    .get(slot)
+                    .is_some_and(|entity| predicate(entity.as_ref()))
+        };
+        if let Some(range) = CellRange::of(area, ENTITY_CELL_SIZE) {
+            if self.oversized.iter().copied().any(matches_slot) {
+                return true;
+            }
+            if range.count() <= self.cells.len() as u64 {
+                for cell in range.cells() {
+                    if let Some(members) = self.cells.get(&cell)
+                        && members.iter().copied().any(matches_slot)
+                    {
+                        return true;
+                    }
+                }
+            } else {
+                for (&cell, members) in &self.cells {
+                    if range.contains(cell) && members.iter().copied().any(matches_slot) {
+                        return true;
+                    }
+                }
+            }
+        } else if (0..self.types.len()).any(matches_slot) {
+            return true;
+        }
+        self.parts.iter().filter_map(Weak::upgrade).any(|part| {
+            let entity = part.get_entity();
+            entity.bounding_box.load().intersects(area) && predicate(part.as_ref())
+        })
+    }
+
     fn has_other_intersecting(
         &self,
         registry: &Arc<Registry>,
@@ -664,6 +704,43 @@ impl PlayerIndex {
         }
     }
 
+    fn any_intersecting(
+        &self,
+        registry: &Arc<PlayerRegistry>,
+        area: &BoundingBox,
+        predicate: &impl Fn(&dyn EntityBase) -> bool,
+    ) -> bool {
+        let matches_slot = |slot: usize| {
+            self.intersects(slot, area)
+                && registry
+                    .get(slot)
+                    .is_some_and(|player| predicate(player.as_ref()))
+        };
+        if let Some(range) = CellRange::of(area, PLAYER_CELL_SIZE) {
+            if self.oversized.iter().copied().any(matches_slot) {
+                return true;
+            }
+            if range.count() <= self.cells.len() as u64 {
+                for cell in range.cells() {
+                    if let Some(members) = self.cells.get(&cell)
+                        && members.iter().copied().any(matches_slot)
+                    {
+                        return true;
+                    }
+                }
+            } else {
+                for (&cell, members) in &self.cells {
+                    if range.contains(cell) && members.iter().copied().any(matches_slot) {
+                        return true;
+                    }
+                }
+            }
+            false
+        } else {
+            (0..self.bounds.len()).any(matches_slot)
+        }
+    }
+
     fn has_other_intersecting(
         &self,
         registry: &Arc<PlayerRegistry>,
@@ -839,6 +916,26 @@ impl EntityIndex {
                 index.rebuild(players);
             }
         }
+    }
+
+    /// Read-only zero-allocation broad-phase check returning `true` on the first intersecting
+    /// player or entity (including multipart sub-entities) satisfying `predicate`.
+    #[must_use]
+    pub fn any_intersecting_box(
+        &self,
+        entities: &Arc<Registry>,
+        players: &Arc<PlayerRegistry>,
+        bb: &BoundingBox,
+        predicate: impl Fn(&dyn EntityBase) -> bool,
+    ) -> bool {
+        if self.with_players(players, |index| {
+            index.any_intersecting(players, bb, &predicate)
+        }) {
+            return true;
+        }
+        self.with_index(entities, |index| {
+            index.any_intersecting(entities, bb, &predicate)
+        })
     }
 
     /// Read-only zero-allocation broad-phase check returning `true` on the first intersecting
@@ -1092,6 +1189,11 @@ impl EntityIndex {
     }
 
     /// Mobs with game event listeners whose body overlaps `area`, in list order.
+    #[must_use]
+    pub fn has_listeners(&self, registry: &Arc<Registry>) -> bool {
+        self.with_index(registry, |index| !index.listeners.is_empty())
+    }
+
     pub fn listeners(
         &self,
         registry: Arc<Registry>,

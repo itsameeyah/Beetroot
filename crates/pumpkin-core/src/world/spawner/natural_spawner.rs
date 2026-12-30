@@ -115,6 +115,13 @@ struct ActiveSpawnPlayer {
     pos: Vector3<f64>,
 }
 
+#[derive(Clone)]
+struct DedupPosCell {
+    min_y: f64,
+    max_y: f64,
+    indices: Vec<usize>,
+}
+
 pub struct LocalMobCapCalculator {
     player_mob_counts: DashMap<i32, MobCounts>,
     players_near_chunk: DashMap<Vector2<i32>, Arc<[i32]>>,
@@ -123,7 +130,7 @@ pub struct LocalMobCapCalculator {
     active_player_counts: Option<Vec<MobCounts>>,
     players_near_chunk_indices: DashMap<Vector2<i32>, Arc<[usize]>, FxBuildHasher>,
     dedup_positions: Option<Arc<[Vector3<f64>]>>,
-    dedup_pos_cells: Option<Arc<FxHashMap<Vector2<i32>, Vec<usize>>>>,
+    dedup_pos_cells: Option<Arc<FxHashMap<Vector2<i32>, DedupPosCell>>>,
 }
 
 impl Clone for LocalMobCapCalculator {
@@ -183,7 +190,7 @@ impl LocalMobCapCalculator {
         let mut cells: FxHashMap<Vector2<i32>, Vec<usize>> = FxHashMap::default();
         let mut seen_blocks: FxHashSet<(i32, i32, i32)> = FxHashSet::default();
         let mut dedup_positions: Vec<Vector3<f64>> = Vec::new();
-        let mut dedup_pos_cells: FxHashMap<Vector2<i32>, Vec<usize>> = FxHashMap::default();
+        let mut dedup_pos_cells: FxHashMap<Vector2<i32>, DedupPosCell> = FxHashMap::default();
         for player in players.iter() {
             if player.gamemode.load() == GameMode::Spectator {
                 continue;
@@ -209,10 +216,16 @@ impl LocalMobCapCalculator {
             if seen_blocks.insert(block_key) {
                 let dedup_idx = dedup_positions.len();
                 dedup_positions.push(pos);
-                dedup_pos_cells
-                    .entry(Vector2::new(block_key.0 >> 7, block_key.2 >> 7))
-                    .or_default()
-                    .push(dedup_idx);
+                let cell = dedup_pos_cells
+                    .entry(Vector2::new(block_key.0 >> 5, block_key.2 >> 5))
+                    .or_insert_with(|| DedupPosCell {
+                        min_y: pos.y,
+                        max_y: pos.y,
+                        indices: Vec::new(),
+                    });
+                cell.min_y = cell.min_y.min(pos.y);
+                cell.max_y = cell.max_y.max(pos.y);
+                cell.indices.push(dedup_idx);
             }
         }
         let active_player_counts = Some(vec![MobCounts::default(); active.len()]);
@@ -234,6 +247,7 @@ impl LocalMobCapCalculator {
         dx * dx + dy * dy
     }
 
+    #[expect(clippy::too_many_lines)]
     fn nearest_player_distance_sq(&self, world: &World, x: f64, y: f64, z: f64) -> Option<f64> {
         const LOCAL_RADIUS_SQ: f64 = 128.0 * 128.0;
         let mut min_dst_sq = f64::MAX;
@@ -241,28 +255,87 @@ impl LocalMobCapCalculator {
         if let (Some(dedup_positions), Some(dedup_pos_cells)) =
             (&self.dedup_positions, &self.dedup_pos_cells)
         {
-            let cx = (x.floor() as i32) >> 7;
-            let cz = (z.floor() as i32) >> 7;
-            for dx_cell in -1..=1 {
-                for dz_cell in -1..=1 {
-                    if let Some(indices) =
-                        dedup_pos_cells.get(&Vector2::new(cx + dx_cell, cz + dz_cell))
-                    {
-                        for &idx in indices {
-                            if let Some(p) = dedup_positions.get(idx) {
-                                let dx = x - p.x;
-                                let dy = y - p.y;
-                                let dz = z - p.z;
-                                let dist_sq = dx * dx + dy * dy + dz * dz;
-                                // Callers immediately reject candidates within 24 blocks.
-                                if dist_sq <= 576.0 {
-                                    return Some(dist_sq);
-                                }
-                                if dist_sq < min_dst_sq {
-                                    min_dst_sq = dist_sq;
-                                    found = true;
-                                }
-                            }
+            let cx = (x.floor() as i32) >> 5;
+            let cz = (z.floor() as i32) >> 5;
+            let visit_cell = |cell_x: i32, cell_z: i32, best: &mut f64, hit: &mut bool| -> bool {
+                let Some(cell) = dedup_pos_cells.get(&Vector2::new(cell_x, cell_z)) else {
+                    return false;
+                };
+                let min_x = f64::from(cell_x << 5);
+                let max_x = min_x + 32.0;
+                let min_z = f64::from(cell_z << 5);
+                let max_z = min_z + 32.0;
+                let dx_box = if x < min_x {
+                    min_x - x
+                } else if x > max_x {
+                    x - max_x
+                } else {
+                    0.0
+                };
+                let dz_box = if z < min_z {
+                    min_z - z
+                } else if z > max_z {
+                    z - max_z
+                } else {
+                    0.0
+                };
+                let dy_box = if y < cell.min_y {
+                    cell.min_y - y
+                } else if y > cell.max_y {
+                    y - cell.max_y
+                } else {
+                    0.0
+                };
+                let cell_min_sq = dx_box * dx_box + dy_box * dy_box + dz_box * dz_box;
+                if cell_min_sq > LOCAL_RADIUS_SQ || (*hit && cell_min_sq >= *best) {
+                    return false;
+                }
+                for &idx in &cell.indices {
+                    if let Some(p) = dedup_positions.get(idx) {
+                        let dx = x - p.x;
+                        let dy = y - p.y;
+                        let dz = z - p.z;
+                        let dist_sq = dx * dx + dy * dy + dz * dz;
+                        // Callers immediately reject candidates within 24 blocks.
+                        if dist_sq <= 576.0 {
+                            *best = dist_sq;
+                            *hit = true;
+                            return true;
+                        }
+                        if dist_sq < *best {
+                            *best = dist_sq;
+                            *hit = true;
+                        }
+                    }
+                }
+                false
+            };
+
+            // Search concentric 32-block rings outward with exact ring & cell-AABB pruning.
+            for ring in 0..=4 {
+                if ring >= 2 && found {
+                    let min_ring = f64::from((ring - 1) * 32);
+                    if min_dst_sq <= min_ring * min_ring {
+                        break;
+                    }
+                }
+                if ring == 0 {
+                    if visit_cell(cx, cz, &mut min_dst_sq, &mut found) {
+                        return Some(min_dst_sq);
+                    }
+                } else {
+                    for d in -ring..=ring {
+                        if visit_cell(cx + d, cz - ring, &mut min_dst_sq, &mut found)
+                            || visit_cell(cx + d, cz + ring, &mut min_dst_sq, &mut found)
+                        {
+                            return Some(min_dst_sq);
+                        }
+                    }
+                    for d in (-ring + 1)..ring {
+                        if visit_cell(cx - ring, cz + d, &mut min_dst_sq, &mut found)
+                            || visit_cell(cx + ring, cz + d, &mut min_dst_sq, &mut found)
+                        {
+                            return Some(min_dst_sq);
                         }
                     }
                 }

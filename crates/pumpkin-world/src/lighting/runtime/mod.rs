@@ -9,7 +9,10 @@ use pumpkin_data::BlockDirection;
 use pumpkin_data::BlockStateId;
 use pumpkin_util::math::position::BlockPos;
 use rustc_hash::{FxBuildHasher, FxHashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Condvar, Mutex, OnceLock, Weak,
+    atomic::{AtomicBool, Ordering},
+};
 
 mod block;
 mod sky;
@@ -21,8 +24,18 @@ mod tests;
 /// Leftover is visible as delayed shadows after mining, placing, or a chunk-border sky refill.
 const LIGHT_UPDATES_PER_PASS: i32 = 16_384;
 
+/// Fast synchronous tick budget before handing bulk lighting bursts to the background
+/// `Beetroot-Light` worker thread (matching vanilla's `ThreadedLevelLightEngine`).
+const SYNC_LIGHT_UPDATES_PER_TICK: i32 = 256;
+
 /// Vanilla `LightEngine.MIN_QUEUE_SIZE`, what `blockNodesToCheck` trims back to.
 const SEEN_RETAINED_CAPACITY: usize = 512;
+
+struct LightWorkerHandle {
+    pending: Mutex<Option<Weak<Level>>>,
+    notify: Condvar,
+    stop: AtomicBool,
+}
 
 /// A queued increase. Vanilla `LightEngine.QueueEntry` without the direction bits.
 #[derive(Clone, Copy)]
@@ -48,6 +61,16 @@ pub struct DynamicLightEngine {
     /// Holds [`Self::check_pending_nodes`]' set of seen positions, kept between drains so a
     /// drain does not allocate one.
     propagate_lock: Mutex<FxHashSet<BlockPos>>,
+    worker: OnceLock<Arc<LightWorkerHandle>>,
+}
+
+impl Drop for DynamicLightEngine {
+    fn drop(&mut self) {
+        if let Some(handle) = self.worker.get() {
+            handle.stop.store(true, Ordering::Release);
+            handle.notify.notify_one();
+        }
+    }
 }
 
 impl DynamicLightEngine {
@@ -60,6 +83,7 @@ impl DynamicLightEngine {
             sky_increase: SegQueue::new(),
             nodes_to_check: SegQueue::new(),
             propagate_lock: Mutex::new(FxHashSet::with_hasher(FxBuildHasher)),
+            worker: OnceLock::new(),
         }
     }
 
@@ -132,28 +156,105 @@ impl DynamicLightEngine {
                 .propagate_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut budget = LIGHT_UPDATES_PER_PASS;
-            // One cursor for the whole pass: consecutive queue entries almost always
-            // sit in the same chunk, so the hit rate climbs well beyond what a single
-            // operation on its own could reach.
-            let mut cursor = ChunkCursor::new(level);
-            self.check_pending_nodes(&mut cursor, &mut budget, &mut seen);
-            // Vanilla trims `blockNodesToCheck` back to 512 after a burst.
-            seen.clear();
-            seen.shrink_to(SEEN_RETAINED_CAPACITY);
-            self.drain_alternating(
-                &mut cursor,
-                &mut budget,
-                (&self.block_decrease, Self::propagate_block_light_decrease),
-                (&self.block_increase, Self::propagate_block_light_increase),
-            );
-            self.drain_alternating(
-                &mut cursor,
-                &mut budget,
-                (&self.sky_decrease, Self::propagate_sky_light_decrease),
-                (&self.sky_increase, Self::propagate_sky_light_increase),
-            );
+            self.drain_with_budget(level, &mut seen, LIGHT_UPDATES_PER_PASS);
         }
+    }
+
+    /// Tick-thread entry point: resolves tiny single-block edits synchronously so normal
+    /// gameplay sees zero lighting lag, then hands heavy bulk lighting bursts off to a
+    /// dedicated low-priority `Beetroot-Light` thread (matching vanilla's
+    /// `ThreadedLevelLightEngine`).
+    pub fn drain_queued_tick(&self, level: &Arc<Level>) {
+        if self.queues_empty() {
+            return;
+        }
+        if let Ok(mut seen) = self.propagate_lock.try_lock() {
+            self.drain_with_budget(level, &mut seen, SYNC_LIGHT_UPDATES_PER_TICK);
+            drop(seen);
+            if !self.queues_empty() {
+                self.wake_worker(level);
+            }
+        }
+    }
+
+    fn drain_with_budget(&self, level: &Arc<Level>, seen: &mut FxHashSet<BlockPos>, max_ops: i32) {
+        let mut budget = max_ops;
+        // One cursor for the whole pass: consecutive queue entries almost always
+        // sit in the same chunk, so the hit rate climbs well beyond what a single
+        // operation on its own could reach.
+        let mut cursor = ChunkCursor::new(level);
+        self.check_pending_nodes(&mut cursor, &mut budget, seen);
+        // Vanilla trims `blockNodesToCheck` back to 512 after a burst.
+        seen.clear();
+        seen.shrink_to(SEEN_RETAINED_CAPACITY);
+        self.drain_alternating(
+            &mut cursor,
+            &mut budget,
+            (&self.block_decrease, Self::propagate_block_light_decrease),
+            (&self.block_increase, Self::propagate_block_light_increase),
+        );
+        self.drain_alternating(
+            &mut cursor,
+            &mut budget,
+            (&self.sky_decrease, Self::propagate_sky_light_decrease),
+            (&self.sky_increase, Self::propagate_sky_light_increase),
+        );
+    }
+
+    fn wake_worker(&self, level: &Arc<Level>) {
+        let handle = self.worker.get_or_init(|| {
+            let handle = Arc::new(LightWorkerHandle {
+                pending: Mutex::new(None),
+                notify: Condvar::new(),
+                stop: AtomicBool::new(false),
+            });
+            let worker_handle = Arc::clone(&handle);
+            let _ = std::thread::Builder::new()
+                .name("Beetroot-Light".to_string())
+                .spawn(move || {
+                    #[cfg(target_os = "linux")]
+                    // SAFETY: `setpriority(PRIO_PROCESS, 0, 5)` adjusts only the calling thread's
+                    // Linux nice value and cannot violate Rust memory safety.
+                    let _ = unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 5) };
+                    loop {
+                        let weak_level = {
+                            let mut guard = worker_handle
+                                .pending
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            while guard.is_none() && !worker_handle.stop.load(Ordering::Acquire) {
+                                guard = worker_handle
+                                    .notify
+                                    .wait(guard)
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            }
+                            if worker_handle.stop.load(Ordering::Acquire) {
+                                break;
+                            }
+                            guard.take()
+                        };
+                        let Some(weak_level) = weak_level else {
+                            continue;
+                        };
+                        let Some(level) = weak_level.upgrade() else {
+                            break;
+                        };
+                        while !level.light_engine.queues_empty()
+                            && !worker_handle.stop.load(Ordering::Acquire)
+                        {
+                            level.light_engine.drain_queued(&level);
+                        }
+                    }
+                });
+            handle
+        });
+        let mut guard = handle
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(Arc::downgrade(level));
+        drop(guard);
+        handle.notify.notify_one();
     }
 
     /// Vanilla `LightEngine.propagateIncreases`: the level an increase spreads and the block it
