@@ -1,0 +1,53 @@
+{
+  "_comment": "DO NOT EDIT: FILE GENERATED AUTOMATICALLY BY PTERODACTYL PANEL - PTERODACTYL.IO",
+  "meta": {
+    "version": "PTDL_v2",
+    "update_url": null
+  },
+  "exported_at": "2026-12-30T21:55:00+00:00",
+  "name": "Beetroot (Minecraft 26.4.1)",
+  "author": "itsameeyah",
+  "description": "High-performance Minecraft 26.4.1 server (Pumpkin fork) built in Rust for massive Civ events. Upload the portable Linux binary as ./beetroot (or set DOWNLOAD_URL and reinstall).",
+  "features": null,
+  "docker_images": {
+    "Debian (Recommended)": "ghcr.io/pterodactyl/yolks:debian",
+    "Ubuntu": "ghcr.io/pterodactyl/yolks:ubuntu"
+  },
+  "file_denylist": [],
+  "startup": "chmod +x ./{{SERVER_BINARY}} && ./{{SERVER_BINARY}}",
+  "config": {
+    "files": "{}",
+    "startup": "{\r\n    \"done\": \"Started server; took\"\r\n}",
+    "logs": "{}",
+    "stop": "stop"
+  },
+  "scripts": {
+    "installation": {
+      "script": "#!/bin/bash\nset -e\ncd /mnt/server\n\nif [ -n \"${DOWNLOAD_URL}\" ]; then\n    echo \"Downloading Beetroot binary from ${DOWNLOAD_URL}...\"\n    curl -fsSL \"${DOWNLOAD_URL}\" -o \"/mnt/server/${SERVER_BINARY}\"\n    chmod +x \"/mnt/server/${SERVER_BINARY}\"\n    echo \"Download complete.\"\nelse\n    echo \"No DOWNLOAD_URL set. Upload your portable Linux binary to /${SERVER_BINARY} via SFTP, then start the server.\"\nfi\n\nif [ -f /mnt/server/pumpkin.toml ] && [ -n \"${SERVER_PORT}\" ]; then\n    awk -v port=\"${SERVER_PORT}\" '\n        /^\\[networking\\.java\\]/ { in_java=1 }\n        /^\\[/ && !/^\\[networking\\.java\\]/ { in_java=0 }\n        in_java && /^address[[:space:]]*=/ { sub(/:[0-9]+\"/, \":\" port \"\\\"\") }\n        { print }\n    ' /mnt/server/pumpkin.toml > /mnt/server/pumpkin.toml.tmp && mv /mnt/server/pumpkin.toml.tmp /mnt/server/pumpkin.toml\n    echo \"Updated [networking.java] port in pumpkin.toml to ${SERVER_PORT}.\"\nfi\n\necho \"Beetroot installation complete.\"\n",
+      "container": "ghcr.io/pterodactyl/installers:debian",
+      "entrypoint": "bash"
+    }
+  },
+  "variables": [
+    {
+      "name": "Server Binary Filename",
+      "description": "Filename of the Beetroot executable in the server root directory.",
+      "env_variable": "SERVER_BINARY",
+      "default_value": "beetroot",
+      "user_viewable": true,
+      "user_editable": true,
+      "rules": "required|string|max:64",
+      "field_type": "text"
+    },
+    {
+      "name": "Binary Download URL (Optional)",
+      "description": "Optional direct URL to download the portable Beetroot Linux binary during install/reinstall. Leave blank to upload manually via SFTP.",
+      "env_variable": "DOWNLOAD_URL",
+      "default_value": "",
+      "user_viewable": true,
+      "user_editable": true,
+      "rules": "nullable|string|max:512",
+      "field_type": "text"
+    }
+  ]
+}
